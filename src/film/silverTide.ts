@@ -555,7 +555,7 @@ const outro: Shot = {
     const credits: [number, number, string][] = [
       [225.1, 230.1, "AN ORIGINAL SONG FOR 100 CHIMERA VOICES"],
       [230.4, 235.4, "SUNG ENTIRELY BY THE CHIMERA PHYSICAL-MODEL VOICE SYNTHESIZER"],
-      [235.8, 240.4, "ANIMATED IN WEFT · DRAWN IN CHIMERA'S FACE SCREEN"],
+      [235.8, 240.4, "DRAWN IN CHIMERA'S FACE SCREEN · AFTER THE WEFT VIDEO"],
     ];
     for (const [a, b, text] of credits) {
       const k = fade(a, b);
