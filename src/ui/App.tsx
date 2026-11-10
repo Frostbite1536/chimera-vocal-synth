@@ -27,6 +27,8 @@ const AnatomyView3D = lazy(() => import("./components/AnatomyView3D.tsx").then((
 // the duet page (`?show=<id>`): two 3D heads replaying a pre-rendered song
 const DuetPage = lazy(() => import("./components/DuetPage.tsx").then((m) => ({ default: m.DuetPage })));
 // the choir page (`?choir=<id>`): every voice of a pre-rendered song as a small 2D head
+// the film page (`?film=<id>`): Silver Tide's story shots in the face screen's wireframe
+const FilmPage = lazy(() => import("./components/FilmPage.tsx").then((m) => ({ default: m.FilmPage })));
 const ChoirPage = lazy(() => import("./components/ChoirPage.tsx").then((m) => ({ default: m.ChoirPage })));
 
 /** the show to play, from `?show=<id>` (a plain folder name under public/shows) */
@@ -209,6 +211,13 @@ function PlayRight() {
 }
 
 export function App() {
+  const film = showId("film");
+  if (film)
+    return (
+      <Suspense fallback={null}>
+        <FilmPage id={film} />
+      </Suspense>
+    );
   const choir = showId("choir");
   if (choir)
     return (

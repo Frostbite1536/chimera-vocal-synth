@@ -80,6 +80,9 @@ async function openShow(t: number) {
   // the transport starts at context time 0, so its playhead is the context time from here on
   await setT(0);
   await play.click();
+  // the pointer away and the button blurred: the film page shows its bar only under the pointer
+  await page.mouse.move(width / 2, 0);
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
   await setT(t);
   // the cameras' opening turn (1.6 s; the views step at most 50 ms a frame)
   for (let i = 0; i < 40; i++) await page.clock.fastForward(50);
