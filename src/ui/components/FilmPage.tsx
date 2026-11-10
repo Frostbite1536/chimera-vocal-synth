@@ -20,7 +20,9 @@ import { getModel } from "../useModel.ts";
 import { VoiceModel } from "../analysis.ts";
 import { V } from "../colors.ts";
 import type { ViewFlags } from "../render/anatomy.ts";
-import { shotAt, type Voice } from "../../film/silverTide.ts";
+import { blackAt, shotsAt, type Shot, type Voice } from "../../film/silverTide.ts";
+import { Fills } from "../../film/fills.ts";
+import * as W from "../../film/world.ts";
 
 interface Lyrics {
   lines: { text: string; start: number; end: number; syllables: { text: string; start: number; end: number }[] }[];
@@ -100,7 +102,22 @@ function FilmCanvas(props: { loaded: Loaded; transport: Transport }) {
       if (m) m.depthTest = true;
     });
     scene.add(beams.group);
-    let occluders: THREE.Object3D[] = [];
+    const fills = new Fills();
+    scene.add(fills.group);
+    // each shot's depth-only occluders, made once and shown only while that shot renders
+    const occ = new Map<Shot, THREE.Object3D[]>();
+    const occluders = (shot: Shot) => {
+      let o = occ.get(shot);
+      if (!o) {
+        o = shot.occluders?.() ?? [];
+        for (const x of o) {
+          x.visible = false;
+          scene.add(x);
+        }
+        occ.set(shot, o);
+      }
+      return o;
+    };
     const camera = new THREE.PerspectiveCamera(36, 16 / 9, 5, 400000);
     const glow = new Glow(2.2, 0.85);
     const heads = {} as Record<Voice, { r: Anatomy3D; model: VoiceModel; track: TeleTrack }>;
@@ -130,7 +147,6 @@ function FilmCanvas(props: { loaded: Loaded; transport: Transport }) {
     fit();
     const inv = new THREE.Matrix4();
     const q = new THREE.Quaternion();
-    let shotName = "";
     let epoch = -1;
     let last = performance.now();
     let raf = 0;
@@ -139,60 +155,81 @@ function FilmCanvas(props: { loaded: Loaded; transport: Transport }) {
       last = now;
       const t = transport.time();
       ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalCompositeOperation = "source-over";
+      ctx.globalAlpha = 1;
       ctx.fillStyle = "#000";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
-      const shot = shotAt(t);
       if (transport.epoch !== epoch) {
         epoch = transport.epoch;
         for (const v of Object.values(heads)) v.r.resetMotion();
       }
-      if (shot && w > 0 && h > 0) {
-        if (shot.name !== shotName) {
-          shotName = shot.name;
-          for (const o of occluders) scene.remove(o);
-          occluders = shot.occluders?.() ?? [];
-          for (const o of occluders) scene.add(o);
+      const active = shotsAt(t);
+      if (active.length && w > 0 && h > 0) {
+        const advanced = new Set<Voice>();
+        for (const { shot, alpha } of active) {
+          if (alpha <= 0.002) continue;
+          const c = shot.camera(t);
+          camera.position.set(...c.pos);
+          camera.lookAt(...c.at);
+          camera.fov = c.fov;
+          camera.aspect = w / h;
+          camera.updateProjectionMatrix();
+          camera.updateMatrixWorld();
+          (scene.fog as THREE.Fog).near = shot.fog[0];
+          (scene.fog as THREE.Fog).far = shot.fog[1];
+          for (const o of occ.values()) for (const x of o) x.visible = false;
+          for (const x of occluders(shot)) x.visible = true;
+          W.setLook(0, 1);
+          beams.begin();
+          fills.begin(camera);
+          const draws = shot.draw({ b: beams, f: fills, cam: camera, t });
+          beams.end();
+          fills.end();
+          gl.autoClear = true;
+          gl.render(scene, camera);
+          gl.autoClear = false;
+          for (const d of draws) {
+            const { r, model, track } = heads[d.voice];
+            // the world camera, seen from the head's frame (its glottis, turned by its yaw)
+            inv.makeRotationY(d.place.yaw).setPosition(d.place.x, d.place.y, d.place.z).invert();
+            r.camera.position.copy(camera.position).applyMatrix4(inv);
+            q.setFromAxisAngle(new THREE.Vector3(0, 1, 0), -d.place.yaw);
+            r.camera.quaternion.copy(q).multiply(camera.quaternion);
+            r.camera.fov = camera.fov;
+            r.camera.aspect = camera.aspect;
+            r.camera.near = camera.near;
+            r.camera.far = camera.far;
+            r.camera.updateProjectionMatrix();
+            r.camera.updateMatrixWorld();
+            const msg = track.message(track.indexAt(t), -1);
+            const a = VoiceModel.articFromArray(msg.t.artic);
+            const tele = transport.isPlaying ? msg : null;
+            // a voice drawn in both shots of a dissolve moves once per frame
+            const step = advanced.has(d.voice) ? 0 : dt;
+            advanced.add(d.voice);
+            r.face.update(tele, step);
+            r.update(model, model.frame(a), a, tele, VIEW, step);
+            gl.clearDepth();
+            gl.render(r.scene, r.camera);
+          }
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.globalCompositeOperation = "lighter";
+          ctx.globalAlpha = alpha;
+          ctx.drawImage(glCanvas, 0, 0, canvas.width, canvas.height);
+          ctx.globalCompositeOperation = "source-over";
+          ctx.globalAlpha = 1;
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          shot.overlay?.(ctx, t, w, h, alpha);
         }
-        const c = shot.camera(t);
-        camera.position.set(...c.pos);
-        camera.lookAt(...c.at);
-        camera.fov = c.fov;
-        camera.aspect = w / h;
-        camera.updateProjectionMatrix();
-        camera.updateMatrixWorld();
-        (scene.fog as THREE.Fog).near = shot.fog[0];
-        (scene.fog as THREE.Fog).far = shot.fog[1];
-        beams.begin();
-        const draws = shot.draw(beams, t, camera);
-        beams.end();
-        gl.autoClear = true;
-        gl.render(scene, camera);
-        gl.autoClear = false;
-        for (const d of draws) {
-          const { r, model, track } = heads[d.voice];
-          // the world camera, seen from the head's frame (its glottis, turned by its yaw)
-          inv.makeRotationY(d.place.yaw).setPosition(d.place.x, d.place.y, d.place.z).invert();
-          r.camera.position.copy(camera.position).applyMatrix4(inv);
-          q.setFromAxisAngle(new THREE.Vector3(0, 1, 0), -d.place.yaw);
-          r.camera.quaternion.copy(q).multiply(camera.quaternion);
-          r.camera.fov = camera.fov;
-          r.camera.aspect = camera.aspect;
-          r.camera.near = camera.near;
-          r.camera.far = camera.far;
-          r.camera.updateProjectionMatrix();
-          r.camera.updateMatrixWorld();
-          const msg = track.message(track.indexAt(t), -1);
-          const a = VoiceModel.articFromArray(msg.t.artic);
-          const tele = transport.isPlaying ? msg : null;
-          r.face.update(tele, dt);
-          r.update(model, model.frame(a), a, tele, VIEW, dt);
-          gl.clearDepth();
-          gl.render(r.scene, r.camera);
-        }
-        ctx.drawImage(glCanvas, 0, 0, canvas.width, canvas.height);
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         words(ctx, loaded.lyrics, t, w, h);
         glow.apply(canvas, ctx, dpr);
+        const k = blackAt(t);
+        if (k > 0) {
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.fillStyle = `rgba(0,0,0,${Math.min(1, k)})`;
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+        }
       }
       raf = requestAnimationFrame(loop);
     };
@@ -202,11 +239,12 @@ function FilmCanvas(props: { loaded: Loaded; transport: Transport }) {
       ro.disconnect();
       for (const v of Object.values(heads)) v.r.dispose();
       beams.dispose();
+      fills.dispose();
       gl.dispose();
       gl.forceContextLoss();
     };
   }, [props]);
-  return <canvas ref={canvasRef} className="film-canvas" aria-label="Silver Tide, the chimera shots" />;
+  return <canvas ref={canvasRef} className="film-canvas" aria-label="Silver Tide, the wireframe film" />;
 }
 
 /** the sung line along the bottom: the words sung so far bright, the rest dim (as the Weft video) */
