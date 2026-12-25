@@ -104,11 +104,6 @@ pub fn call(a: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::body;
-    use crate::render::render_blocks;
-    use chimera::math::js_round;
-    use chimera::phonetics::planner::{PhraseInput, PlanOptions, plan_phrases};
-    use chimera::voice::human_voice::{HumanVoice, SourcePatch};
 
     const HOP: usize = 480;
 
@@ -197,24 +192,21 @@ mod tests {
 
     #[test]
     fn speak_sounds_like_render_text_up_to_the_silent_tail() {
-        // the same plan and voice as `render text`, so the same samples until speak cuts the tail
-        let text = "Tonight we vote.";
-        let s = spoken(text, "male").take;
-        let b = body("male").unwrap();
+        // the samples `render text` writes until speak cuts the tail. The stops are aspirated and
+        // the weak vowels lengthened by a plan option (`english_speech`) that speak once left out,
+        // which "Tonight we vote." against a copy of speak's own plan did not show
+        let text = "Paper cups and a tomato, a top cat ate it to pieces.";
         let g = g2p().unwrap();
-        let phrases = g.to_phrases(text);
-        let inputs: Vec<PhraseInput> = phrases.iter().map(|p| PhraseInput { segments: p.segments.clone(), intonation: Some(p.intonation), pause: Some(p.pause) }).collect();
-        let plan = plan_phrases(&inputs, &PlanOptions { body: "male".into(), t0: 0.05, f0: Some(112.0), ..Default::default() });
-        let mut v = HumanVoice::new(FS, b, 2);
-        v.set_source(&SourcePatch::f0(112.0));
-        v.schedule(&plan.gestures);
-        let mut x = vec![0f32; js_round(FS * (plan.end + 0.3)) as usize];
-        render_blocks(&mut v, &mut x);
-        assert!(s.pcm.len() < x.len() - FS as usize / 10, "the cut saves at least 0.1 s: {} of {}", s.pcm.len(), x.len());
-        assert_eq!(&s.pcm[..], &x[..s.pcm.len()]);
-        // what was cut is below -60 dB of the peak
-        let peak = x.iter().fold(0f32, |m, v| m.max(v.abs()));
-        assert!(x[s.pcm.len()..].iter().all(|v| v.abs() < peak * 1e-2), "the tail has sound");
+        for body in ["male", "female", "child"] {
+            let s = spoken(text, body).take;
+            let x = crate::render::say(&g, text, body).unwrap().out;
+            assert!(s.pcm.len() < x.len() - FS as usize / 10, "{body}: the cut saves at least 0.1 s: {} of {}", s.pcm.len(), x.len());
+            let differs = s.pcm.iter().zip(&x).position(|(a, b)| a != b);
+            assert_eq!(differs.map(|i| i as f64 / FS), None, "{body}: speak leaves render text at this time (s)");
+            // what was cut is below -60 dB of the peak
+            let peak = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+            assert!(x[s.pcm.len()..].iter().all(|v| v.abs() < peak * 1e-2), "{body}: the tail has sound");
+        }
     }
 
     fn melody(json: &str) -> Melody {

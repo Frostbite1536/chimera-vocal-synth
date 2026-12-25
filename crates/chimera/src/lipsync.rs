@@ -346,7 +346,7 @@ pub fn speak(g2p: &EnglishG2P, text: &str, body_name: &str, fs: f64) -> Result<S
         .collect::<Vec<_>>()
         .join(" | ");
     let inputs: Vec<PhraseInput> = phrases.iter().map(|p| PhraseInput { segments: p.segments.clone(), intonation: Some(p.intonation), pause: Some(p.pause) }).collect();
-    let plan = plan_phrases(&inputs, &PlanOptions { body: body_name.into(), t0: 0.05, f0: Some(f0), ..Default::default() });
+    let plan = plan_phrases(&inputs, &PlanOptions { body: body_name.into(), t0: 0.05, f0: Some(f0), english_speech: true, ..Default::default() });
     let mut voice = HumanVoice::new(fs, b, 2);
     voice.set_source(&SourcePatch::f0(f0));
     voice.schedule(&plan.gestures);
