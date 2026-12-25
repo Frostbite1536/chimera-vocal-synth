@@ -1,5 +1,5 @@
 /**
- * One part of a MusicXML score → the melody file `chimera render notes` sings:
+ * One part of a MusicXML score → the melody file `chimera render notes --voice natural` sings:
  * `{"bpm", "lyrics", "notes": [[midi, beats], ...]}`.
  *
  *   bun tools/musicxml-to-notes.ts <score.mxl|score.musicxml> [part-id] [--bpm N] [--out part.json]
@@ -21,10 +21,12 @@
  *
  * Lyrics: a score splits words into syllables its own way ("to-ge-ther"), and the dictionary
  * can't say a lone "ge". So each word is joined back up and syllabified by the engine's
- * dictionary, as `render notes` will. When the dictionary finds fewer syllables than the word's
- * notes, the last vowel holds over the rest (with a warning); when it finds more ("ba" is
- * "B.A."), the tool stops: respell the word with `--spell` ("ba=bah"). A melisma inside a word
- * moves to the word's end unless every piece is one syllable on its own (also warned).
+ * dictionary, as `render notes --voice natural` will. (The CLI's default voice, classic, splits a
+ * few words differently, "wave's" in two, and then refuses the file for its syllable count.) When
+ * the dictionary finds fewer syllables than the word's notes, the last vowel holds over the rest
+ * (with a warning); when it finds more ("ba" is "B.A."), the tool stops: respell the word with
+ * `--spell` ("ba=bah"). A melisma inside a word moves to the word's end unless every piece is one
+ * syllable on its own (also warned).
  *
  * The tempo comes from the score's first `<sound tempo>` unless `--bpm` is given; later tempo
  * changes are ignored (warned). `.mxl` is unzipped with the system `unzip`.
@@ -290,7 +292,7 @@ for (const s of sung) {
   if (s.syllabic === "single" || s.syllabic === "end") open = null;
 }
 
-// The engine's dictionary, as `render notes` uses it. engine.ts calls the wasm when it loads,
+// The engine's dictionary, as `render notes --voice natural` uses it. engine.ts calls the wasm when it loads,
 // so it is imported only after initChimera.
 await initChimera(readFileSync(new URL("../src/wasm/chimera.wasm", import.meta.url)));
 const { EnglishG2P, lyricsToSyllables } = await import("../src/wasm/engine.ts");
@@ -334,4 +336,4 @@ const out = JSON.stringify({ bpm, lyrics, notes });
 if (outPath) await Bun.write(outPath, out + "\n");
 else console.log(out);
 const sounding = notes.filter((n) => n[0] > 0).length;
-console.error(`${partId}: ${sounding} sung notes, ${notes.reduce((s, n) => s + n[1], 0)} beats at ${bpm} bpm`);
+console.error(`${partId}: ${sounding} sung notes, ${notes.reduce((s, n) => s + n[1], 0)} beats at ${bpm} bpm; syllables counted for chimera render notes --voice natural`);
