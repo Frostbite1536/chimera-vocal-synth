@@ -42,6 +42,7 @@ usage: chimera <command> [args] [--float]
   calibrate vowels     [male|female|child|all] [--missing] [--out file]
                        (--missing: fit only vowels the table lacks; existing entries stay untouched)
   calibrate consonants [--out file]
+  licenses       (the notices of the dictionaries built into this binary)
 
 Output names are stems (<out>.wav). --float writes 32-bit float WAVs instead of 16-bit PCM.
 Calibration writes the tables the engine embeds, in crates/chimera/src/phonetics/.";
@@ -49,7 +50,7 @@ Calibration writes the tables the engine embeds, in crates/chimera/src/phonetics
 /// The output rate of every render.
 pub const FS: f64 = 48000.0;
 
-/// The repository root (data files and the generated tables are found from here).
+/// The repository root (the judges' data and the generated tables are found from here).
 pub fn repo_path(rel: &str) -> String {
     format!("{}/../../{rel}", env!("CARGO_MANIFEST_DIR"))
 }
@@ -154,6 +155,14 @@ fn run(args: Vec<String>) -> Result<(), String> {
         }
         ["calibrate", "vowels", ..] => calibrate::vowels(&args[2..]),
         ["calibrate", "consonants", ..] => calibrate::consonants(&args[2..]),
+        ["licenses", ..] => {
+            println!(
+                "The dictionaries built into this binary keep their own licenses.\n\nCMU Pronouncing Dictionary:\n\n{}\nMandarin lexicon:\n\n{}",
+                render::CMUDICT_LICENSE,
+                render::MANDARIN_LICENSE
+            );
+            Ok(())
+        }
         ["help" | "--help" | "-h", ..] => {
             println!("{USAGE}");
             Ok(())

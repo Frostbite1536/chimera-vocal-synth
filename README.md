@@ -104,6 +104,9 @@ bun tools/spectrogram.ts in.wav out.png
 bun tools/musicxml-to-notes.ts score.mxl P1 --out p1.json   # a score's part → `render notes` melody
 ```
 
+`cargo install --path crates/chimera-cli` puts `chimera` on your PATH. The dictionaries are built in,
+so renders work without the checkout (`chimera licenses` prints their notices).
+
 ## Docs
 
 - [docs/architecture.md](docs/architecture.md): the acoustic model (FDTD airway, sources,

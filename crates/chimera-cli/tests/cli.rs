@@ -619,3 +619,19 @@ fn syllables_flag_scan_skips_the_lyrics_argument() {
     let en_trailing: serde_json::Value = serde_json::from_str(&chimera(&["syllables", "caza", "en", "--dialect"])).unwrap();
     assert_eq!(en_trailing, en_plain);
 }
+
+/// `chimera` must speak without its checkout: the dictionaries used to be read from the path it was
+/// compiled at. Running a copied binary can't show that here, because that path still exists.
+#[test]
+fn the_dictionaries_and_their_notices_are_built_into_the_binary() {
+    let bin = std::fs::read(env!("CARGO_BIN_EXE_chimera")).unwrap();
+    for name in ["cmudict.txt.gz", "mandarin.txt.gz"] {
+        let gz = std::fs::read(format!("{}/../../public/data/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        assert!(bin.windows(gz.len()).any(|w| w == gz), "{name} isn't in the binary");
+    }
+
+    // both licenses ask that their notice go with a copy
+    let licenses = chimera(&["licenses"]);
+    assert!(licenses.contains("Carnegie Mellon University"), "{licenses}");
+    assert!(licenses.contains("(c) 2016 mozillazg") && licenses.contains("(c) 2017 mozillazg"), "{licenses}");
+}
