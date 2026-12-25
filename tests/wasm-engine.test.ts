@@ -3,12 +3,13 @@
  * for bit) on the voice scenarios, driven through the gesture-record codec the worklet uses.
  * Needs `bun run wasm` (the wasm build) and cargo (it renders the native reference).
  */
+import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "bun:test";
 import { readFileSync, existsSync } from "node:fs";
-import { writeGestures, CONTROL_KEYS, GESTURE_RECORD } from "../src/wasm/wire.ts";
+import { writeGestures, writeSteps, scheduleRecords, CONTROL_KEYS, GESTURE_RECORD, MAX_BEAT_STEPS } from "../src/wasm/wire.ts";
 import type { Gesture } from "../src/wasm/types.ts";
 
-const ROOT = new URL("..", import.meta.url).pathname;
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const WASM = `${ROOT}target/wasm32-unknown-unknown/release/chimera_wasm.wasm`;
 const SOURCE_KEYS = ["f0", "glide", "pressure", "breathiness", "tension", "fry", "roughness", "vibratoDepth", "vibratoRate", "drift", "voiced", "brightness"];
 
@@ -88,5 +89,63 @@ describe("wasm engine", () => {
   test("gesture records are 272 bytes", () => {
     expect(GESTURE_RECORD).toBe(272);
     expect(CONTROL_KEYS.length).toBe(22);
+  });
+
+  // #100: the worklet's path for a long beat (writeSteps → engine_set_beat) played only the first
+  // 128 steps, then looped, and the tempo stopped at 200 bpm
+  test.skipIf(!existsSync(WASM))("a 256-step beat plays to its last step at 240 bpm", () => {
+    const x = instance();
+    const fn = (name: string) => x[name] as F;
+    const fs = 16000;
+    const h = fn("engine_new")(fs);
+    const steps = Array.from({ length: 300 }, (_, i) => ({ id: ["B", "t", "Pf", "t"][i % 4] }));
+    const n = writeSteps(x.memory.buffer, fn("engine_records")(h), steps);
+    expect(n).toBe(MAX_BEAT_STEPS);
+    fn("engine_set_beat")(h, 1, n, 240, 0, 1);
+    let last = -1, top = -1, firstAt = -1, loopedAt = -1;
+    for (let i = 0; i < 17 * fs && loopedAt < 0; i += 128) {
+      fn("engine_render")(h, 128);
+      const s = fn("engine_beat_step")(h);
+      if (s === 0 && firstAt < 0) firstAt = i / fs;
+      if (s >= 0 && s < last) loopedAt = i / fs;
+      top = Math.max(top, s);
+      last = s;
+    }
+    expect(top).toBe(MAX_BEAT_STEPS - 1);
+    // 256 sixteenths at 240 bpm: 16 s
+    expect(loopedAt - firstAt).toBeCloseTo(16, 1);
+  });
+
+  // review of #239: past the score's room a plan's gestures are only dropped, so encoding and sending
+  // them was work for nothing on the audio thread, and it grew with the plan: 79,000 gestures took
+  // 20 ms (the worklet sends these pieces a render quantum apart: tests/live-control.test.ts)
+  test.skipIf(!existsSync(WASM))("a plan far past the score's room is sent a record area at a time, and stops at the room", () => {
+    const x = instance();
+    const fn = (name: string) => x[name] as F;
+    const h = fn("engine_new")(48000);
+    const room = () => fn("engine_score_room")(h);
+    expect(room()).toBe(16384);
+    // the exports, counting what reaches the engine
+    let sent = 0, calls = 0, refused = 0;
+    const counting = {
+      ...x,
+      engine_schedule: (h: number, n: number, lead: number, replace: number) => (calls++, (sent += n), fn("engine_schedule")(h, n, lead, replace)),
+      engine_refuse: (h: number, n: number) => ((refused += n), fn("engine_refuse")(h, n)),
+    } as unknown as Parameters<typeof scheduleRecords>[0];
+    const plan: Gesture[] = Array.from({ length: 5 * 16384 }, (_, i) => ({ t0: 1 + i * 1e-3, t1: 1.5 + i * 1e-3, rampIn: 0.04, rampOut: 0.05, strength: 1, targets: { breath: 0.5 } }));
+    // a score partly full takes the room left, a record area at a time, and counts the rest
+    scheduleRecords(counting, h, plan.slice(0, 100), 0.03, false);
+    sent = calls = 0;
+    scheduleRecords(counting, h, plan, 0.03, false);
+    expect([sent, calls, refused, room()]).toEqual([16384 - 100, 5, plan.length - (16384 - 100), 0]);
+    // a replacing plan has the whole score
+    sent = calls = refused = 0;
+    scheduleRecords(counting, h, plan, 0.03, true);
+    expect([sent, calls, refused, room()]).toEqual([16384, 5, plan.length - 16384, 0]);
+    // a full score takes nothing more (one call, empty, as an empty plan makes)
+    sent = calls = refused = 0;
+    scheduleRecords(counting, h, plan.slice(0, 10), 0.03, false);
+    expect([sent, calls, refused]).toEqual([0, 1, 10]);
+    fn("engine_free")(h);
   });
 });

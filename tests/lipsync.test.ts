@@ -1,7 +1,8 @@
 /**
  * The takes with a mouth (`chimera::lipsync`, for Weft) through the wasm build match the native
  * `chimera speak | sing | call` byte for byte: the same 16-bit samples, word timings, notes and
- * mouth. Needs `bun run wasm` and cargo (it runs the native CLI).
+ * mouth. The wasm build is the natural engine, and the CLI speaks and sings with classic unless told
+ * otherwise. Needs `bun run wasm` and cargo (it runs the native CLI).
  */
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -38,13 +39,13 @@ describe("lipsync takes", () => {
     await initChimera(readFileSync(WASM));
     call("g2pLoad", { text: gunzipSync(readFileSync(`${ROOT}public/data/cmudict.txt.gz`)).toString("utf8") });
 
-    same(call("speak", { text: "Oh, five thousand.", body: "female" }), native(["speak", "--text", "Oh, five thousand.", "--body", "female"]));
+    same(call("speak", { text: "Oh, five thousand.", body: "female" }), native(["speak", "--text", "Oh, five thousand.", "--body", "female", "--voice", "natural"]));
 
     const melody = { bpm: 120, lyrics: "Hel-lo moon", notes: [[60, 1], [62, 1], [0, 1], [64, 2]] };
     const dir = mkdtempSync(join(tmpdir(), "chimera-melody-"));
     try {
       writeFileSync(join(dir, "m.json"), JSON.stringify(melody));
-      same(call("sing", { melody, body: "child" }), native(["sing", "--melody", join(dir, "m.json"), "--body", "child"]));
+      same(call("sing", { melody, body: "child" }), native(["sing", "--melody", join(dir, "m.json"), "--body", "child", "--voice", "natural"]));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

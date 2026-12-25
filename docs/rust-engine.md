@@ -56,8 +56,14 @@ port can be reviewed file against file. `chimera::engine::Engine` is the old pro
   which all reuse buffers held in their structs.
 - **Bounded state with defined overflow.** The gesture score holds at most
   `GestureScore::CAPACITY` (16 384) gestures. A gesture added past that is dropped and counted
-  (the TS score had no bound). Each `schedule` command takes at most 4 000 gestures, as the TS
-  worklet did. Pruning compacts in place and keeps insertion order, which matters because
+  (the TS score had no bound). One `schedule` takes `MAX_SCHEDULE` (4 000) gestures at most,
+  what the plugin can afford a note on its audio thread, and no more than the score's room; the
+  rest is counted as dropped at once, without being shifted. The wasm record area holds as many,
+  so the worklet sends a longer plan in pieces, the first with its message and then one a render
+  quantum, all on the first piece's offset (a piece is minutes of speech, so they're in long
+  before they play), and stops at the room (`engine_score_room`, `engine_refuse`). Whatever
+  empties the score (a stop, a replacing plan, a body change, the beat stopping) drops the pieces
+  still to come. Pruning compacts in place and keeps insertion order, which matters because
   blends sum in that order.
 - **Commands that allocate.** These are meant for when nothing is sounding, or for a host that
   builds things off the audio thread:
@@ -98,8 +104,9 @@ port can be reviewed file against file. `chimera::engine::Engine` is the old pro
   `js_round`, which rounds halves up. The PRNG uses explicit wrapping `u32` arithmetic.
 - **Precision.** State and gesture values are `f64` throughout; only output and telemetry are
   `f32`, as the TS `Float32Array`s were.
-- **No FTZ/DAZ.** Hosts must not enable flush-to-zero or denormals-are-zero, because those
-  change the samples. The engine already flushes silent state itself.
+- **No FTZ/DAZ where identity with the browser matters.** Flush-to-zero and denormals-are-zero
+  change the samples, and the engine already flushes silent state itself. The plugin gives this up:
+  nih-plug forces flush-to-zero, and a plugin has no browser to match (`docs/plugin.md`).
 
 ## Port fidelity
 
@@ -272,5 +279,5 @@ render call and so it isn't needed.
 - **Determinism on aarch64/macOS** is untested.
 - **Performance beyond TS parity.** Exactness with the TS engine ruled out reciprocal
   multiplies and similar changes in the FDTD step. That's possible now, with a re-bless.
-- **Real-time planning.** `plan_note_on` allocates; a JDAW live-input path will want a
-  non-allocating form.
+- **Real-time planning of speech and songs.** Live notes don't allocate (`control::singer`, over
+  `plan_note_on_into` and friends); `plan_utterance` and `plan_song` still do.

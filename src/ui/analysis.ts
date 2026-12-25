@@ -4,7 +4,13 @@
  * vowel-space interpolation for the vowel map. Never runs inside the audio thread.
  */
 import { airwayModel, dropAirwayModel, airwayFrame, airwayAreas, airwayTransfer, TractMap, NEUTRAL, ARTIC_KEYS, VOWELS, VOWEL_TARGETS, type AirwayModel, type HumanArtic, type HumanBody, type HumanFrame } from "../wasm/engine.ts";
+
 import { bodyWeights, type BodyMix } from "./body.ts";
+
+/** Language-specific vowels that the planner sings but the vowel space leaves out: Mandarin's
+ *  apical vowels ɿ ʅ and retracted u̠ ʊ̠, and Finnish's calibrated æ̞ u̝ ɑ̠, which would sit on
+ *  top of the English u ʊ æ ɑ the map is drawn for. */
+const NOT_ON_THE_MAP = new Set(["ɿ", "ʅ", "u̠", "ʊ̠", "æ̞", "u̝", "ɑ̠"]);
 
 export interface VowelPoint {
   ipa: string;
@@ -41,7 +47,9 @@ export class VoiceModel {
     const parts = bodyWeights(body)
       .filter(([, w]) => w > 0)
       .map(([n, w]) => ({ w, table: VOWEL_TARGETS[n] ?? {} }));
-    this.vowels = VOWELS.filter((v) => parts.every((p) => p.table[v.ipa])).map((v) => {
+    // the vowel space (chart, pad, readouts) leaves out the Mandarin-only vowels (NOT_ON_THE_MAP);
+    // the planner still sings them
+    this.vowels = VOWELS.filter((v) => !NOT_ON_THE_MAP.has(v.ipa) && parts.every((p) => p.table[v.ipa])).map((v) => {
       const at = (f: (t: (typeof parts)[number]["table"][string]) => number | undefined) => {
         let acc = 0, ws = 0;
         for (const p of parts) {

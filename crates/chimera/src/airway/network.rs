@@ -160,6 +160,20 @@ pub struct LinearElements {
     pub rad_area: Vec<f64>,
 }
 
+/// Below this a state is nothing (the network's own silence is 1e-9): see `flush_tiny`.
+pub const TINY: f64 = 1e-30;
+#[inline]
+pub fn tiny(x: &mut f64) {
+    if x.abs() < TINY {
+        *x = 0.0;
+    }
+}
+/// A number too small to be held at full precision, which a processor computes with slowly.
+#[inline]
+pub fn is_denormal(x: f64) -> bool {
+    x != 0.0 && x.abs() < f64::MIN_POSITIVE
+}
+
 /// A turbulence noise source request (control rate).
 #[derive(Clone, Copy, Debug)]
 pub struct NoiseSpec {
@@ -218,11 +232,11 @@ pub struct AirwayNetwork {
     pub n_nodes: usize,
     pub p: Vec<f64>,
     /// current node area (cm²)
-    pub area: Vec<f64>,
+    area: Vec<f64>,
     area_target: Vec<f64>,
     area_step: Vec<f64>,
     /// current minimum (sub-section) area per node: drives kinetic losses and Reynolds numbers
-    pub amin: Vec<f64>,
+    amin: Vec<f64>,
     amin_target: Vec<f64>,
     amin_step: Vec<f64>,
     /// nodes with ≥3 connections get a compliance floor for leapfrog stability
@@ -249,7 +263,7 @@ pub struct AirwayNetwork {
     /// diagnostics: use the larger kinetic coefficient for both flow directions
     pub symmetric_kinetic: bool,
     /// current section length (cm)
-    pub dx: Vec<f64>,
+    dx: Vec<f64>,
     dx_target: Vec<f64>,
     dx_step: Vec<f64>,
     vol: Vec<f64>,
@@ -327,9 +341,44 @@ pub struct AirwayNetwork {
     pub noise_scale: f64,
     /// last output sample (radiated pressure derivative)
     pub out: f64,
+
+    // --- geometry held between steps ---
+    /// A node whose area, minimum and length do not move in a block keeps what `step` derives from them, and a
+    /// series branch between two such nodes keeps its element values: the same numbers, not computed again.
+    /// Off: everything is derived on every step, as before (diagnostics; the samples are the same either way).
+    /// Change geometry through the targets and begin_block so the cached values stay in sync.
+    pub hold_geometry: bool,
+    /// nodes whose geometry does not move in this block (`begin_block`)
+    node_static: Vec<bool>,
+    /// a step has derived everything since the geometry was last set from outside a step
+    settled: bool,
+    /// what the held values were derived with: the viscous factor, the closure threshold, the node area floor
+    held_with: [f64; 3],
+    /// per series branch, from the step before: effective area, inertance, resistance, the two kinetic coefficients, and closed
+    held_area: Vec<f64>,
+    held_l: Vec<f64>,
+    held_r: Vec<f64>,
+    held_kf: Vec<f64>,
+    held_kb: Vec<f64>,
+    held_closed: Vec<bool>,
 }
 
 impl AirwayNetwork {
+    /// Current node areas (cm²).
+    pub fn area(&self) -> &[f64] {
+        &self.area
+    }
+
+    /// Minimum cross-sectional area per node (cm²).
+    pub fn amin(&self) -> &[f64] {
+        &self.amin
+    }
+
+    /// Current node lengths (cm).
+    pub fn dx(&self) -> &[f64] {
+        &self.dx
+    }
+
     pub fn new(fs: f64) -> Self {
         AirwayNetwork {
             fs,
@@ -410,6 +459,16 @@ impl AirwayNetwork {
             rad_l_prev: Vec::new(),
             rad_u: Vec::new(),
             rad_prev_total: 0.0,
+            hold_geometry: true,
+            node_static: Vec::new(),
+            settled: false,
+            held_with: [0.0; 3],
+            held_area: Vec::new(),
+            held_l: Vec::new(),
+            held_r: Vec::new(),
+            held_kf: Vec::new(),
+            held_kb: Vec::new(),
+            held_closed: Vec::new(),
             noise: Vec::with_capacity(16),
             noise_next: Vec::with_capacity(16),
             rng: Rng::new(12345),
@@ -587,6 +646,14 @@ impl AirwayNetwork {
         self.port_kex = zf(b);
         self.port_slit = zf(b);
         self.port_half = vec![false; b];
+        self.node_static = vec![false; n];
+        self.settled = false;
+        self.held_area = zf(b);
+        self.held_l = zf(b);
+        self.held_r = zf(b);
+        self.held_kf = zf(b);
+        self.held_kb = zf(b);
+        self.held_closed = vec![false; b];
         self.port_extra_r = zf(b);
         self.branch_area = zf(b);
         for j in 0..b {
@@ -672,6 +739,7 @@ impl AirwayNetwork {
 
     /// Jump the geometry to the current targets immediately (initialisation; no dV/dt transient).
     pub fn snap_to_targets(&mut self) {
+        self.settled = false;
         for k in 0..self.n_nodes {
             self.area[k] = self.area_target[k];
             self.amin[k] = self.amin_target[k];
@@ -698,6 +766,7 @@ impl AirwayNetwork {
             self.area_step[k] = (self.area_target[k] - self.area[k]) * inv;
             self.amin_step[k] = (self.amin_target[k] - self.amin[k]) * inv;
             self.dx_step[k] = (self.dx_target[k] - self.dx[k]) * inv;
+            self.node_static[k] = self.area_step[k] == 0.0 && self.amin_step[k] == 0.0 && self.dx_step[k] == 0.0;
             if !self.fixed[k] {
                 let ap = self.p[k].abs();
                 if ap > max_p {
@@ -705,6 +774,8 @@ impl AirwayNetwork {
                 }
             }
         }
+        // the first step of the block derives everything; the later ones keep what cannot have changed
+        self.settled = false;
         // flush decayed state to zero (avoids denormal slowdowns in silent tails)
         if max_p < 1e-9 {
             let mut max_u = 0.0;
@@ -719,6 +790,50 @@ impl AirwayNetwork {
             if self.b_kind[j] == KIND_PORT {
                 self.port_area_step[j] = (self.port_area_target[j] - self.port_area[j]) * inv;
             }
+        }
+        self.flush_tiny();
+    }
+
+    /// How many of the states `flush_tiny` looks after are denormal (for tests: none should be).
+    pub fn denormal_states(&self) -> usize {
+        let per_node = [&self.p, &self.wall_v, &self.wall_y, &self.vol_src1, &self.vol_src2];
+        let per_branch = [&self.u, &self.mom, &self.rad_ul, &self.rad_u];
+        let arrays = per_node.iter().chain(per_branch.iter()).map(|a| a.iter().filter(|x| is_denormal(**x)).count()).sum::<usize>();
+        let noise = self.noise.iter().map(|s| [s.hp, s.lp1, s.lp2, s.level].iter().filter(|x| is_denormal(**x)).count()).sum::<usize>();
+        arrays + noise + is_denormal(self.rad_prev_total) as usize
+    }
+
+    /// Zero whatever has decayed to nothing, each on its own. The flush above waits for the whole
+    /// network to fall silent, but one part can die away while another sounds: a nasal tract shut
+    /// off by the velum, a sealed cell, the wall-movement source once the mouth has stopped moving.
+    /// Their states then shrink into the denormal range and stay there (a one-pole decay rounds a
+    /// small enough denormal back to itself), and arithmetic on denormals is several times slower:
+    /// measured, a block took four times as long after the velum had been lowered and raised.
+    /// WebAssembly has no flush-to-zero mode, so it is done here, once a control block.
+    fn flush_tiny(&mut self) {
+        for k in 0..self.n_nodes {
+            if !self.fixed[k] {
+                tiny(&mut self.p[k]);
+            }
+            tiny(&mut self.wall_v[k]);
+            tiny(&mut self.wall_y[k]);
+            tiny(&mut self.vol_src1[k]);
+            tiny(&mut self.vol_src2[k]);
+        }
+        for j in 0..self.n_branches {
+            tiny(&mut self.u[j]);
+            tiny(&mut self.mom[j]);
+        }
+        for r in 0..self.rad_ul.len() {
+            tiny(&mut self.rad_ul[r]);
+            tiny(&mut self.rad_u[r]);
+        }
+        tiny(&mut self.rad_prev_total);
+        for s in self.noise.iter_mut() {
+            tiny(&mut s.hp);
+            tiny(&mut s.lp1);
+            tiny(&mut s.lp2);
+            tiny(&mut s.level);
         }
     }
 
@@ -781,6 +896,16 @@ impl AirwayNetwork {
         //    the split keeps mass conserved.
         let sq = self.squeeze_area;
         let vol_on = self.enable_volume_source;
+        // What the geometry gives the solver (1/A, √A, the half-section terms, a series branch's L, R and kinetic
+        // coefficients) costs two divisions and a square root per node and more per branch, 96 000 times a second.
+        // Where the geometry stands still in a block (the trachea, the nose and the sinuses always; the tract
+        // through a held vowel) those are the numbers of the step before, so they are kept, not computed again.
+        // The first step after `begin_block`, or after anything they depend on is set, computes them all.
+        let visc = sqrt((RHO * MU * self.viscous_omega) / 2.0) * self.viscous_scale;
+        let with = [visc, self.closed_area, min_a];
+        let held = self.hold_geometry && self.settled && self.held_with == with;
+        self.held_with = with;
+        self.settled = true;
         if vol_on {
             self.spill.fill(0.0);
         }
@@ -790,6 +915,13 @@ impl AirwayNetwork {
             let dx = &mut self.dx;
             let inj = &mut self.spill; // the per-node raw injection accumulator
             for k in 0..n {
+                if held && self.node_static[k] {
+                    // nothing moved: no volume is displaced, and the areas, the length and what follows from them stand
+                    self.inv_lsum[k] = 0.0;
+                    self.flow_sum[k] = self.ext_flow[k];
+                    self.ext_flow[k] = 0.0;
+                    continue;
+                }
                 let mut a = area[k] + self.area_step[k];
                 if a < 0.0 {
                     a = 0.0;
@@ -863,7 +995,6 @@ impl AirwayNetwork {
         }
 
         // 3) branches
-        let visc = sqrt((RHO * MU * self.viscous_omega) / 2.0) * self.viscous_scale;
         let closed = self.closed_area;
         let half_rho = 0.5 * RHO;
         let enable_energy_safe = self.energy_safe;
@@ -885,6 +1016,9 @@ impl AirwayNetwork {
             let (u_arr, mom, l_prev, psrc) = (&mut self.u[..nb], &mut self.mom[..nb], &mut self.l_prev[..nb], &self.psrc[..nb]);
             let branch_area = &mut self.branch_area[..nb];
             let port_area = &mut self.port_area[..nb];
+            let node_static = &self.node_static[..n];
+            let held_area = &mut self.held_area[..nb];
+            let (held_l, held_r, held_kf, held_kb, held_closed) = (&mut self.held_l[..nb], &mut self.held_r[..nb], &mut self.held_kf[..nb], &mut self.held_kb[..nb], &mut self.held_closed[..nb]);
             let (port_area_step, port_len, port_half, port_slit, port_extra_r, port_kin, port_kex) = (&self.port_area_step[..nb], &self.port_len[..nb], &self.port_half[..nb], &self.port_slit[..nb], &self.port_extra_r[..nb], &self.port_kin[..nb], &self.port_kex[..nb]);
             for j in 0..nb {
                 let a = b_a[j];
@@ -894,18 +1028,34 @@ impl AirwayNetwork {
                 let mut kf: f64;
                 let mut kb: f64;
                 let a_eff: f64;
-                if b_kind[j] == KIND_SERIES {
+                if held && b_kind[j] == KIND_SERIES && node_static[a] && node_static[b] {
+                    // both ends stand still: the branch is what it was on the step before
+                    a_eff = held_area[j];
+                    if held_closed[j] {
+                        branch_area[j] = a_eff;
+                        u_arr[j] = 0.0;
+                        mom[j] = 0.0;
+                        continue;
+                    }
+                    l = held_l[j];
+                    r = held_r[j];
+                    kf = held_kf[j];
+                    kb = held_kb[j];
+                } else if b_kind[j] == KIND_SERIES {
                     let aa = area[a];
                     let ab = area[b];
                     let ma = amin[a];
                     let mb = amin[b];
                     a_eff = if ma < mb { ma } else { mb };
+                    held_area[j] = a_eff;
                     if (if aa < ab { aa } else { ab }) < closed || a_eff < closed {
+                        held_closed[j] = true;
                         u_arr[j] = 0.0;
                         mom[j] = 0.0;
                         branch_area[j] = a_eff;
                         continue;
                     }
+                    held_closed[j] = false;
                     let ia = inv_a[a];
                     let ib = inv_a[b];
                     l = half_rho * (half_l[a] + half_l[b]);
@@ -928,6 +1078,10 @@ impl AirwayNetwork {
                     if cb > 0.0 {
                         kb += 0.1 * half_rho * cb * cb;
                     }
+                    held_l[j] = l;
+                    held_r[j] = r;
+                    held_kf[j] = kf;
+                    held_kb[j] = kb;
                 } else {
                     port_area[j] += port_area_step[j];
                     let mut ap = port_area[j];

@@ -215,7 +215,7 @@ fn a_realistic_sliding_closure_with_trapped_pressure_releases_without_spikes() {
         }
         // acoustically open cells only: squeeze-film pressure inside a closing gap is physical
         for k in 0..n {
-            if net.area[t.node(k)] > 0.1 {
+            if net.area()[t.node(k)] > 0.1 {
                 peak_p = js_max(peak_p, net.p[t.node(k)].abs());
             }
         }
@@ -252,7 +252,7 @@ fn fast_but_articulator_limited_closure_gives_bounded_piston_pressure() {
         }
         assert!(net.step().is_finite());
         for k in 0..n {
-            if net.area[t.node(k)] > 0.1 {
+            if net.area()[t.node(k)] > 0.1 {
                 peak_p = js_max(peak_p, net.p[t.node(k)].abs());
             }
         }

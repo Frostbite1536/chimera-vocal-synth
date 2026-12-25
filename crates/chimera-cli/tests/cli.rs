@@ -87,6 +87,50 @@ fn calibrate_consonants_reproduces_the_committed_table() {
     );
 }
 
+/// `--missing` fits only the vowels the table lacks and leaves every other entry as it was, byte
+/// for byte: with nothing missing it rewrites the file unchanged.
+#[test]
+fn calibrate_vowels_missing_changes_nothing_when_nothing_is_missing() {
+    let committed = std::fs::read_to_string(format!("{PHONETICS}/vowelTargets.generated.json")).unwrap();
+    let out = tmp("vowelTargets-missing.json");
+    std::fs::write(&out, &committed).unwrap();
+    chimera(&["calibrate", "vowels", "all", "--missing", "--out", &out]);
+    assert!(std::fs::read_to_string(&out).unwrap() == committed, "nothing missing: the file must not change");
+}
+
+/// `--missing` fits a vowel the file lacks and leaves every other entry as it was. An apical vowel
+/// is fitted with its tip and lips pinned even though [i], whose lips it takes, is not refitted
+/// (it came out unpinned, lips narrowed, with no word of it).
+#[test]
+fn calibrate_vowels_missing_fits_only_the_missing_vowel_and_pins_an_apical_one() {
+    let committed = std::fs::read_to_string(format!("{PHONETICS}/vowelTargets.generated.json")).unwrap();
+    // the first ɿ entry is the male body's: cut it out of the text
+    let key = "\"ɿ\": {";
+    let a = committed[..committed.find(key).unwrap()].rfind('\n').unwrap();
+    let b = a + 1 + committed[a + 1..].find("\n  },\n").unwrap() + "\n  },".len();
+    let without = format!("{}{}", &committed[..a], &committed[b..]);
+    let json = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+    assert!(json(&without)["male"].get("ɿ").is_none() && json(&without)["female"].get("ɿ").is_some());
+    let out = tmp("vowelTargets-missing-apical.json");
+    std::fs::write(&out, &without).unwrap();
+    chimera(&["calibrate", "vowels", "male", "--missing", "--out", &out]);
+    let (was, now) = (json(&committed), json(&std::fs::read_to_string(&out).unwrap()));
+    for body in ["male", "female", "child"] {
+        for (ipa, entry) in was[body].as_object().unwrap() {
+            if (body, ipa.as_str()) != ("male", "ɿ") {
+                assert_eq!(&now[body][ipa], entry, "{body} {ipa} changed");
+            }
+        }
+    }
+    let (fit, i, old) = (&now["male"]["ɿ"]["artic"], &now["male"]["i"]["artic"], &was["male"]["ɿ"]["artic"]);
+    for k in ["lipAp", "lipProt", "lipWidth"] {
+        assert_eq!(fit[k], i[k], "ɿ's {k} is [i]'s");
+    }
+    for k in ["ttX", "ttY", "ttCurl"] {
+        assert_eq!(fit[k], old[k], "ɿ's {k} is pinned");
+    }
+}
+
 /// About 100 s in release. Not byte-identical: the Nelder–Mead fit runs 1 800 + 2 × 1 000
 /// iterations on a flat minimum, which amplifies last-ulp differences between V8's libm and Rust's
 /// (in the airway geometry and the transfer function) into ~1e-4 changes of the fitted posture.
@@ -347,6 +391,11 @@ fn compare_csd_refuses_an_unmapped_phoneme() {
 
 #[test]
 fn render_notes_artic_tracks_follow_the_sound_without_changing_it() {
+    artic_tracks_follow_the_sound("classic");
+    artic_tracks_follow_the_sound("natural");
+}
+
+fn artic_tracks_follow_the_sound(voice: &str) {
     let melody = tmp("melody.json");
     std::fs::write(
         &melody,
@@ -354,8 +403,8 @@ fn render_notes_artic_tracks_follow_the_sound_without_changing_it() {
     )
     .unwrap();
     let (plain, tracked, tracks) = (tmp("notes-plain"), tmp("notes-tracked"), tmp("notes-artic.json"));
-    chimera(&["render", "notes", &melody, &plain, "female"]);
-    let stdout = chimera(&["render", "notes", &melody, &tracked, "female", "--artic", &tracks]);
+    chimera(&["render", "notes", &melody, &plain, "female", "--voice", voice]);
+    let stdout = chimera(&["render", "notes", &melody, &tracked, "female", "--voice", voice, "--artic", &tracks]);
     let a = std::fs::read(format!("{plain}.wav")).unwrap();
     let b = std::fs::read(format!("{tracked}.wav")).unwrap();
     assert!(a == b, "--artic changed the sound");
@@ -378,7 +427,62 @@ fn render_notes_artic_tracks_follow_the_sound_without_changing_it() {
 }
 
 #[test]
+fn render_notes_sings_a_front_ends_syllables_without_lyrics() {
+    // a language front end writes IPA syllables; no lyrics, no pronouncing dictionary
+    let melody = tmp("melody-syllables.json");
+    let syl = |onset: &[&str], v: &str, coda: &[&str]| {
+        let segs = |xs: &[&str]| xs.iter().map(|x| serde_json::json!({ "ipa": x })).collect::<Vec<_>>();
+        serde_json::json!({ "text": v, "onset": segs(onset), "nucleus": { "ipa": v }, "coda": segs(coda), "wordEnd": true, "phraseEnd": false })
+    };
+    let j = serde_json::json!({
+        "bpm": 120, "t0": 0, "notes": [[0, 1], [67, 1], [63, 0.5], [60, 1.5]],
+        "syllables": [syl(&["t"], "eɪ", &["k"]), syl(&["m"], "aɪ", &[]), syl(&["h"], "æ", &["n", "d"])],
+    });
+    std::fs::write(&melody, j.to_string()).unwrap();
+    let (stem, tracks) = (tmp("notes-syllables"), tmp("notes-syllables-artic.json"));
+    let stdout = chimera(&["render", "notes", &melody, &stem, "female", "--artic", &tracks, "--voice", "natural"]);
+    assert!(stdout.contains("3 notes"), "{stdout}");
+    let t: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&tracks).unwrap()).unwrap();
+    let keys: Vec<&str> = t["keys"].as_array().unwrap().iter().map(|k| k.as_str().unwrap()).collect();
+    let lip = keys.iter().position(|k| *k == "lipAp").unwrap();
+    let ap = |i: usize| t["frames"][i][lip].as_f64().unwrap();
+    // the /m/ of the second syllable (its note starts at 1 s) closes the lips, its vowel opens them
+    let closed = (85..105).map(ap).fold(f64::MAX, f64::min);
+    let open = (105..125).map(ap).fold(f64::MIN, f64::max);
+    assert!(closed < 0.1 && open > 0.5, "lipAp closed {closed}, open {open}");
+}
+
+#[test]
+fn the_cli_reads_russian_lyrics() {
+    // The CLI reads lyrics through its own call into the router (on #85, a list of its own): a
+    // language missing there is skipped, and the cargo tests on lyrics_to_syllables still pass
+    let syl: serde_json::Value = serde_json::from_str(&chimera(&["syllables", "в лесу́ молоко́"])).unwrap();
+    let texts: Vec<&str> = syl.as_array().unwrap().iter().map(|s| s["text"].as_str().unwrap()).collect();
+    assert_eq!(texts, ["в ле", "су\u{301}", "мо", "ло", "ко\u{301}"]);
+    // and a melody with Russian lyrics renders one syllable per note
+    let melody = tmp("melody-russian.json");
+    let j = serde_json::json!({ "bpm": 120, "lyrics": "молоко́", "notes": [[60, 1], [62, 1], [64, 2]] });
+    std::fs::write(&melody, j.to_string()).unwrap();
+    let stdout = chimera(&["render", "notes", &melody, &tmp("notes-russian"), "male", "--voice", "natural"]);
+    assert!(stdout.contains("3 notes"), "{stdout}");
+}
+
+#[test]
+fn render_notes_reads_chinese_lyrics_through_the_mandarin_front_end() {
+    // the bundled lexicon (public/data/mandarin.txt.gz): one note per character, 银行 as yin2 hang2
+    let melody = tmp("melody-zh.json");
+    std::fs::write(&melody, r#"{"bpm": 120, "t0": 0, "lyrics": "我爱银行，你好", "notes": [[60,1],[62,1],[64,1],[65,1],[64,1],[62,2]]}"#).unwrap();
+    let stdout = chimera(&["render", "notes", &melody, &tmp("notes-zh"), "male", "--voice", "natural"]);
+    assert!(stdout.contains("6 notes"), "{stdout}");
+}
+
+#[test]
 fn render_notes_tele_records_the_live_telemetry_without_changing_the_sound() {
+    tele_records_the_live_telemetry("classic");
+    tele_records_the_live_telemetry("natural");
+}
+
+fn tele_records_the_live_telemetry(voice: &str) {
     let melody = tmp("tele-melody.json");
     std::fs::write(
         &melody,
@@ -386,9 +490,9 @@ fn render_notes_tele_records_the_live_telemetry_without_changing_the_sound() {
     )
     .unwrap();
     let (plain, tracked, tele, tracks) = (tmp("tele-plain"), tmp("tele-tracked"), tmp("voice.tele"), tmp("tele-artic.json"));
-    chimera(&["render", "notes", &melody, &plain, "female"]);
+    chimera(&["render", "notes", &melody, &plain, "female", "--voice", voice]);
     // both recordings at once: each keeps its own cadence
-    let stdout = chimera(&["render", "notes", &melody, &tracked, "female", "--tele", &tele, "--artic", &tracks]);
+    let stdout = chimera(&["render", "notes", &melody, &tracked, "female", "--voice", voice, "--tele", &tele, "--artic", &tracks]);
     let a = std::fs::read(format!("{plain}.wav")).unwrap();
     let b = std::fs::read(format!("{tracked}.wav")).unwrap();
     assert!(a == b, "--tele changed the sound");
@@ -431,10 +535,15 @@ fn render_notes_tele_records_the_live_telemetry_without_changing_the_sound() {
 
 #[test]
 fn speak_writes_a_clip_and_prints_its_word_timings_and_mouth_track() {
+    speak_writes_a_clip("classic");
+    speak_writes_a_clip("natural");
+}
+
+fn speak_writes_a_clip(voice: &str) {
     let a = tmp("speak-a.wav");
     let b = tmp("speak-b.wav");
     let run = |path: &str| -> serde_json::Value {
-        let stdout = chimera(&["speak", path, "--text", "Five thousand dollars.", "--body", "female"]);
+        let stdout = chimera(&["speak", path, "--text", "Five thousand dollars.", "--body", "female", "--voice", voice]);
         serde_json::from_str(stdout.trim()).expect("one JSON object")
     };
     let first = run(&a);
@@ -480,4 +589,101 @@ fn speak_runs_away_from_the_checkout_and_carries_the_dictionary_notice() {
 
     let licenses = chimera(&["licenses"]);
     assert!(licenses.contains("Carnegie Mellon University") && licenses.contains("Redistributions in binary form"), "{licenses}");
+}
+
+#[test]
+fn the_cli_reads_spanish_lyrics_in_three_dialects() {
+    let castellano: serde_json::Value = serde_json::from_str(&chimera(&[
+        "syllables", "Córdoba higuera crecí", "es", "--dialect", "castellano",
+    ])).unwrap();
+    let texts: Vec<&str> = castellano.as_array().unwrap().iter().map(|s| s["text"].as_str().unwrap()).collect();
+    assert_eq!(texts, ["Cór", "do", "ba", "hi", "gue", "ra", "cre", "cí"]);
+
+    let phones: Vec<String> = castellano.as_array().unwrap().iter().map(|s| {
+        let mut out = String::new();
+        for p in s["onset"].as_array().unwrap().iter().chain(std::iter::once(&s["nucleus"])).chain(s["coda"].as_array().unwrap()) {
+            out.push_str(p["ipa"].as_str().unwrap());
+        }
+        out
+    }).collect();
+    assert!(phones.join("").contains("θ"));
+
+    let rioplatense: serde_json::Value = serde_json::from_str(&chimera(&[
+        "syllables", "lluvia mayo mismo", "es", "--dialect", "rioplatense",
+    ])).unwrap();
+    let rioplatense_text = rioplatense.to_string();
+    assert!(rioplatense_text.contains("ʃ"), "{rioplatense_text}");
+    assert!(rioplatense_text.contains("h"), "{rioplatense_text}");
+
+    let melody = tmp("melody-es.json");
+    let j = serde_json::json!({
+        "bpm": 120,
+        "lang": "es",
+        "dialect": "castellano",
+        "lyrics": "Córdoba higuera crecí",
+        "notes": [[60,1],[62,1],[64,1],[65,1],[64,1],[62,1],[60,1],[62,1]],
+    });
+    std::fs::write(&melody, j.to_string()).unwrap();
+    let stem = tmp("notes-es");
+    let stdout = chimera(&["render", "notes", &melody, &stem, "male", "--voice", "natural"]);
+    assert!(stdout.contains("8 notes"), "{stdout}");
+    assert!(std::fs::read(format!("{stem}.wav")).unwrap().starts_with(b"RIFF"));
+
+    let stem = tmp("speak-es");
+    let stdout = chimera(&["render", "spanish", &stem, "La guerra en la tierra del país.", "male", "--dialect", "castellano"]);
+    assert!(stdout.contains("wrote"), "{stdout}");
+    assert!(std::fs::read(format!("{stem}.wav")).unwrap().starts_with(b"RIFF"));
+}
+
+/// Precomputed syllables already carry their sounds, so `lang` and `dialect` are lyrics-only.
+/// Main read neither; a file with `"lang": "ko"` (or null) renders there and must render here.
+#[test]
+fn render_notes_reads_lang_and_dialect_only_for_lyrics() {
+    let syllables = serde_json::json!([{ "text": "na", "onset": [{ "ipa": "n" }], "nucleus": { "ipa": "a" }, "coda": [] }]);
+    for (name, lang) in [("ko", serde_json::json!("ko")), ("null", serde_json::Value::Null)] {
+        let melody = tmp(&format!("melody-syllables-{name}.json"));
+        let j = serde_json::json!({
+            "bpm": 120, "t0": 0, "lang": lang, "dialect": "us",
+            "notes": [[60, 1]], "syllables": syllables,
+        });
+        std::fs::write(&melody, j.to_string()).unwrap();
+        let stdout = chimera(&["render", "notes", &melody, &tmp(&format!("notes-syllables-{name}")), "male", "--voice", "natural"]);
+        assert!(stdout.contains("1 notes"), "{name}: {stdout}");
+    }
+
+    // an English notes file may carry "dialect": "us"; it renders as on main
+    let melody = tmp("melody-en-dialect.json");
+    std::fs::write(&melody, r#"{"bpm": 120, "t0": 0, "lang": "en", "dialect": "us", "lyrics": "hello", "notes": [[60, 1], [62, 1]]}"#).unwrap();
+    let stdout = chimera(&["render", "notes", &melody, &tmp("notes-en-dialect"), "male", "--voice", "natural"]);
+    assert!(stdout.contains("2 notes"), "{stdout}");
+}
+
+/// The lyrics are the first positional and may themselves be "--dialect": only the option
+/// arguments are scanned for the flag, as on main, where no scan exists.
+#[test]
+fn syllables_flag_scan_skips_the_lyrics_argument() {
+    let syl: serde_json::Value = serde_json::from_str(&chimera(&["syllables", "--dialect", "en"])).unwrap();
+    let texts: Vec<&str> = syl.as_array().unwrap().iter().map(|s| s["text"].as_str().unwrap()).collect();
+    assert_eq!(texts[0], "dialect");
+
+    // a dialect is Spanish: with no language positional the flag may come right after the lyrics
+    let with_flag: serde_json::Value =
+        serde_json::from_str(&chimera(&["syllables", "caza", "--dialect", "castellano"])).unwrap();
+    let with_lang: serde_json::Value =
+        serde_json::from_str(&chimera(&["syllables", "caza", "es", "--dialect", "castellano"])).unwrap();
+    assert_eq!(with_flag, with_lang);
+    assert!(with_flag.to_string().contains("θ"), "{with_flag}");
+    let neutro: serde_json::Value = serde_json::from_str(&chimera(&["syllables", "caza", "es"])).unwrap();
+    assert!(!neutro.to_string().contains("θ"), "{neutro}");
+
+    // a dialect applies only to Spanish; en/tr/fi ignore the flag (and its value), it is not an error
+    let en_with_junk: serde_json::Value =
+        serde_json::from_str(&chimera(&["syllables", "caza", "en", "--dialect", "junk"])).unwrap();
+    let en_plain: serde_json::Value = serde_json::from_str(&chimera(&["syllables", "caza", "en"])).unwrap();
+    assert_eq!(en_with_junk, en_plain);
+    let fi_plain: serde_json::Value = serde_json::from_str(&chimera(&["syllables", "caza", "fi"])).unwrap();
+    let fi_flag: serde_json::Value = serde_json::from_str(&chimera(&["syllables", "caza", "fi", "--dialect", "castellano"])).unwrap();
+    assert_eq!(fi_flag, fi_plain);
+    let en_trailing: serde_json::Value = serde_json::from_str(&chimera(&["syllables", "caza", "en", "--dialect"])).unwrap();
+    assert_eq!(en_trailing, en_plain);
 }

@@ -4,19 +4,21 @@
 //! `mouth.shapes` per 10 ms; `mouth.channels`, how open, round and spread, base-36 per 10 ms)
 //! and, for speech and song, the clip-relative `[start, end)` of each whitespace word. The
 //! rendering and the mouth are the engine's (`chimera::lipsync`); this file reads arguments and
-//! writes files.
+//! writes files. `speak` and `sing` take `--voice classic|natural`, the engine to use.
 //!
 //! - `speak <out.wav> --text "…" [--body male|female|child]`: English text, the `render text`
 //!   plan, cut after its silent tail.
 //! - `sing <out.wav> --melody melody.json [--body …]`: `{ bpm, lyrics, notes: [[midi, beats], …],
 //!   vibrato?, t0? }` as `render notes` reads it; also prints `lead` (the clip time of the first
-//!   note's beat) and `notes` (each sounding note's `[start, end)`).
+//!   note's beat) and `notes` (each sounding note's `[start, end)`). Only lyrics are sung: a melody
+//!   with `syllables` or another `lang` is `render notes --voice natural`'s.
 //! - `call <out.wav> --creature songbird|seal|alligator|elephant [--call <id>]`: one call, its
 //!   beak or jaw as the mouth (`rest` or `open`). `call --list` prints the creatures' calls.
 
 use crate::render::g2p;
-use crate::{FS, wav};
+use crate::{FS, Voice, classic, wav};
 use chimera::lipsync::{self, Melody};
+use chimera::phonetics::mandarin::is_han;
 use serde_json::{Value, json};
 
 fn write(out: &str, pcm: &[f32], mut summary: Value) -> Result<(), String> {
@@ -46,24 +48,53 @@ fn flag<'a>(values: &[(&str, &'a str)], name: &str) -> Option<&'a str> {
     values.iter().rev().find(|(k, _)| *k == name).map(|(_, v)| *v)
 }
 
-/// `speak <out.wav> --text "…" [--body male|female|child]`
+/// `speak <out.wav> --text "…" [--body male|female|child] [--voice classic|natural]`
 pub fn speak(a: &[String]) -> Result<(), String> {
-    const USE: &str = "speak <out.wav> --text \"English text.\" [--body male|female|child]";
-    let (out, v) = parse(a, USE, &["--text", "--body"])?;
+    const USE: &str = "speak <out.wav> --text \"English text.\" [--body male|female|child] [--voice classic|natural]";
+    let (out, v) = parse(a, USE, &["--text", "--body", "--voice"])?;
     let (Some(out), Some(text)) = (out, flag(&v, "--text")) else { return Err(USE.to_string()) };
-    let spoken = lipsync::speak(&g2p()?, text, flag(&v, "--body").unwrap_or("male"), FS)?;
-    write(out, &spoken.take.pcm, spoken.to_json())
+    let body = flag(&v, "--body").unwrap_or("male");
+    match Voice::named(flag(&v, "--voice"))? {
+        Voice::Classic => {
+            let spoken = classic::lipsync::speak(&classic::g2p()?, text, body, FS)?;
+            write(out, &spoken.take.pcm, spoken.to_json())
+        }
+        Voice::Natural => {
+            let spoken = lipsync::speak(&g2p()?, text, body, FS)?;
+            write(out, &spoken.take.pcm, spoken.to_json())
+        }
+    }
 }
 
-/// `sing <out.wav> --melody melody.json [--body male|female|child]`
+/// `sing <out.wav> --melody melody.json [--body male|female|child] [--voice classic|natural]`
 pub fn sing(a: &[String]) -> Result<(), String> {
-    const USE: &str = "sing <out.wav> --melody melody.json [--body male|female|child]";
-    let (out, v) = parse(a, USE, &["--melody", "--body"])?;
+    const USE: &str = "sing <out.wav> --melody melody.json [--body male|female|child] [--voice classic|natural]";
+    let (out, v) = parse(a, USE, &["--melody", "--body", "--voice"])?;
     let (Some(out), Some(path)) = (out, flag(&v, "--melody")) else { return Err(USE.to_string()) };
+    let voice = Voice::named(flag(&v, "--voice"))?;
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let melody: Melody = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
-    let sung = lipsync::sing(&g2p()?, &melody, flag(&v, "--body").unwrap_or("male"), FS)?;
-    write(out, &sung.take.pcm, sung.to_json())
+    let bad = |e: serde_json::Error| format!("{path}: {e}");
+    let body = flag(&v, "--body").unwrap_or("male");
+    // neither engine's `sing` reads these fields (it would sing "es" as English), nor has it the
+    // Mandarin lexicon
+    let j: Value = serde_json::from_str(&text).map_err(bad)?;
+    let han = j["lyrics"].as_str().is_some_and(|l| l.chars().any(is_han));
+    if let Some(what) = classic::foreign_field(&j).or(han.then(|| "Chinese characters".to_string())) {
+        return Err(format!("sing does not read {what}: use render notes --voice natural"));
+    }
+    match voice {
+        Voice::Classic => {
+            classic::english_only(&j)?;
+            let melody = serde_json::from_str(&text).map_err(bad)?;
+            let sung = classic::lipsync::sing(&classic::g2p()?, &melody, body, FS)?;
+            write(out, &sung.take.pcm, sung.to_json())
+        }
+        Voice::Natural => {
+            let melody: Melody = serde_json::from_str(&text).map_err(bad)?;
+            let sung = lipsync::sing(&g2p()?, &melody, body, FS)?;
+            write(out, &sung.take.pcm, sung.to_json())
+        }
+    }
 }
 
 /// `call <out.wav> --creature <id> [--call <id>]`, or `call --list`
@@ -83,11 +114,6 @@ pub fn call(a: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::body;
-    use crate::render::render_blocks;
-    use chimera::math::js_round;
-    use chimera::phonetics::planner::{PhraseInput, PlanOptions, plan_phrases};
-    use chimera::voice::human_voice::{HumanVoice, SourcePatch};
 
     const HOP: usize = 480;
 
@@ -176,24 +202,21 @@ mod tests {
 
     #[test]
     fn speak_sounds_like_render_text_up_to_the_silent_tail() {
-        // the same plan and voice as `render text`, so the same samples until speak cuts the tail
-        let text = "Tonight we vote.";
-        let s = spoken(text, "male").take;
-        let b = body("male").unwrap();
+        // the samples `render text` writes until speak cuts the tail. The stops are aspirated and
+        // the weak vowels lengthened by a plan option (`english_speech`) that speak once left out,
+        // which "Tonight we vote." against a copy of speak's own plan did not show
+        let text = "Paper cups and a tomato, a top cat ate it to pieces.";
         let g = g2p().unwrap();
-        let phrases = g.to_phrases(text);
-        let inputs: Vec<PhraseInput> = phrases.iter().map(|p| PhraseInput { segments: p.segments.clone(), intonation: Some(p.intonation), pause: Some(p.pause) }).collect();
-        let plan = plan_phrases(&inputs, &PlanOptions { body: "male".into(), t0: 0.05, f0: Some(112.0), ..Default::default() });
-        let mut v = HumanVoice::new(FS, b, 2);
-        v.set_source(&SourcePatch::f0(112.0));
-        v.schedule(&plan.gestures);
-        let mut x = vec![0f32; js_round(FS * (plan.end + 0.3)) as usize];
-        render_blocks(&mut v, &mut x);
-        assert!(s.pcm.len() < x.len() - FS as usize / 10, "the cut saves at least 0.1 s: {} of {}", s.pcm.len(), x.len());
-        assert_eq!(&s.pcm[..], &x[..s.pcm.len()]);
-        // what was cut is below -60 dB of the peak
-        let peak = x.iter().fold(0f32, |m, v| m.max(v.abs()));
-        assert!(x[s.pcm.len()..].iter().all(|v| v.abs() < peak * 1e-2), "the tail has sound");
+        for body in ["male", "female", "child"] {
+            let s = spoken(text, body).take;
+            let x = crate::render::say(&g, text, body).unwrap().out;
+            assert!(s.pcm.len() < x.len() - FS as usize / 10, "{body}: the cut saves at least 0.1 s: {} of {}", s.pcm.len(), x.len());
+            let differs = s.pcm.iter().zip(&x).position(|(a, b)| a != b);
+            assert_eq!(differs.map(|i| i as f64 / FS), None, "{body}: speak leaves render text at this time (s)");
+            // what was cut is below -60 dB of the peak
+            let peak = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+            assert!(x[s.pcm.len()..].iter().all(|v| v.abs() < peak * 1e-2), "{body}: the tail has sound");
+        }
     }
 
     fn melody(json: &str) -> Melody {

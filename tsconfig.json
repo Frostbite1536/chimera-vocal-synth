@@ -15,5 +15,5 @@
     "noEmit": true,
     "types": ["bun"]
   },
-  "include": ["src", "tools", "tests", "songs"]
+  "include": ["src", "tools", "tests", "songs", "crates/chimera-plugin/host-test", "crates/chimera-plugin/release.ts"]
 }

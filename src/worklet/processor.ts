@@ -2,13 +2,15 @@
  * CHIMERA AudioWorklet processor: the Rust engine (wasm) on the audio thread.
  *
  * Messages map to engine calls as they arrive (between render quanta, on this thread), so their
- * order is the order they take effect. process() renders, measures load and posts fixed-size
- * telemetry (~60 Hz). If the engine traps (a bug), the processor outputs silence from then on and
- * reports once; the main thread may build a new node, which restarts playback state.
+ * order is the order they take effect. process() schedules a long plan's next piece, renders,
+ * measures load and posts fixed-size telemetry (~60 Hz). If the engine traps (a bug), the processor
+ * outputs silence from then on and reports once; the main thread may build a new node, which
+ * restarts playback state.
  */
-import { writeGestures, writeSteps, fromUtf8, utf8, CONTROL_KEYS } from "../wasm/wire.ts";
+import { schedulePiece, writeSteps, fromUtf8, utf8, CONTROL_KEYS } from "../wasm/wire.ts";
+import { TELE_HEADER, TELE_LABELS, decodeTelemetry, telemetryLength } from "./telemetry.ts";
 import type { ToWorklet, FromWorklet, TelemetryMessage } from "./protocol.ts";
-import type { BodyMix, CreatureTelemetry } from "../wasm/types.ts";
+import type { BodyMix, CreatureTelemetry, Gesture } from "../wasm/types.ts";
 
 // Minimal AudioWorkletGlobalScope typings
 declare const sampleRate: number;
@@ -23,10 +25,6 @@ type Exports = { memory: WebAssembly.Memory } & Record<string, Fn>;
 
 const ARTIC_KEYS = CONTROL_KEYS.slice(0, 17);
 const SOURCE_KEYS = ["f0", "glide", "pressure", "breathiness", "tension", "fry", "roughness", "vibratoDepth", "vibratoRate", "drift", "voiced", "brightness"];
-/** scalars at the head of the human telemetry block (crates/chimera-wasm/src/lib.rs) */
-const TELE_HEADER = 16;
-/** gestures taken from one schedule message */
-const MAX_GESTURES = 4000;
 
 /** What the engine says about the creature it switched to (crates/chimera-wasm/src/lib.rs). */
 interface CreatureInfo {
@@ -45,6 +43,13 @@ class ChimeraProcessor extends AudioWorkletProcessor {
   private blocks = 0;
   private load = 0;
   private creature: CreatureInfo | null = null;
+  /**
+   * A long plan's rest, with the offset its first piece got and a vibrato sent since (NaN: none).
+   * One at most: only Speak and Sing plans are that long, and they replace.
+   */
+  private rest: { gestures: readonly Gesture[]; i: number; off: number; vibrato: number } | null = null;
+  /** A schedule message encoded a piece since the last render, so process() skips its own. */
+  private sent = false;
 
   constructor(options: { processorOptions: { module: WebAssembly.Module } }) {
     super();
@@ -107,6 +112,8 @@ class ChimeraProcessor extends AudioWorkletProcessor {
     switch (m.type) {
       case "body":
         x.engine_set_body(h, m.body.female, m.body.child);
+        // the new voice starts with an empty score and its clock at zero: the rest would land late
+        this.rest = null;
         this.postReady();
         break;
       case "artic": {
@@ -134,21 +141,35 @@ class ChimeraProcessor extends AudioWorkletProcessor {
         this.telemetryOn = m.enabled;
         break;
       case "schedule": {
-        // planning happened on the main thread; the engine shifts the gestures onto its clock
-        const n = writeGestures(this.mem, x.engine_records(h), m.gestures, MAX_GESTURES);
-        const off = x.engine_schedule(h, n, m.lead ?? 0.03, m.replace ? 1 : 0);
+        // planning happened on the main thread; the engine shifts the gestures onto its clock. A
+        // record area's worth goes in now and the rest a piece a render quantum, none in this one,
+        // so no quantum encodes more than a piece. A piece is minutes of speech: the rest is in long
+        // before it plays
+        if (m.replace) this.rest = null;
+        const r = { gestures: m.gestures, i: 0, off: 0, vibrato: NaN };
+        const off = (r.off = schedulePiece(x, h, r, m.lead ?? 0.03, m.replace));
+        if (r.i < r.gestures.length) this.rest = r;
+        this.sent = true;
         if (m.segments.length) this.post({ type: "planned", id: m.id, t0: off, end: m.end + off, segments: m.segments.map((s) => ({ ...s, t0: s.t0 + off, t1: s.t1 + off })) });
         break;
       }
       case "stopSpeech":
         x.engine_stop_speech(h);
+        this.rest = null;
         break;
       case "release":
         x.engine_release(h, m.tag);
         break;
+      case "sungVibrato":
+        x.engine_set_sung_vibrato(h, m.cents);
+        // it changes what's in the score; the rest takes it as it goes in
+        if (this.rest) this.rest.vibrato = m.cents;
+        break;
       case "beat": {
         const n = m.steps ? writeSteps(this.mem, x.engine_records(h), m.steps) : 0;
         x.engine_set_beat(h, m.steps ? 1 : 0, n, m.bpm ?? NaN, m.swing ?? NaN, m.playing === undefined ? 2 : m.playing ? 1 : 0);
+        // stopping a playing beat empties the score (the UI sends a stop only then)
+        if (m.playing === false) this.rest = null;
         break;
       }
       case "beatHit":
@@ -189,6 +210,9 @@ class ChimeraProcessor extends AudioWorkletProcessor {
     }
     const t0 = Date.now();
     try {
+      // a long plan's next piece, in the load the app measures (it picks the 32 kHz fallback)
+      if (this.sent) this.sent = false;
+      else if (this.rest) this.feed();
       const p = this.x.engine_render(this.h, ch0.length);
       ch0.set(new Float32Array(this.mem, p, ch0.length));
     } catch (err) {
@@ -210,21 +234,23 @@ class ChimeraProcessor extends AudioWorkletProcessor {
     return true;
   }
 
+  /** The next piece of a long plan's rest, on the offset its first piece got. */
+  private feed(): void {
+    const x = this.x, h = this.h, r = this.rest!;
+    schedulePiece(x, h, r, r.off - x.engine_clock(h), false);
+    if (!Number.isNaN(r.vibrato)) x.engine_set_sung_vibrato(h, r.vibrato);
+    if (r.i === r.gestures.length) this.rest = null;
+  }
+
   /** The human voice's telemetry block → the message the UI reads. */
   private humanTelemetry(): TelemetryMessage {
     const x = this.x, h = this.h;
     const p = x.engine_telemetry(h);
-    const [phLen, orLen, velumPort, f0, voicing, pLung, outRms, noiseLevel, noiseNode, gate, clock, nArtic, nPh, nOr, nScope, nActive] = new Float64Array(this.mem, p, TELE_HEADER);
-    const all = new Float64Array(this.mem, p, TELE_HEADER + nArtic + 3 * (nPh + nOr) + 2 * nScope);
-    let o = TELE_HEADER;
-    const take = (n: number) => Float32Array.from(all.subarray(o, (o += n)));
-    const artic = take(nArtic), phAreas = take(nPh), orAreas = take(nOr), pressureRms = take(nPh + nOr), flow = take(nPh + nOr), glottalArea = take(nScope), glottalFlow = take(nScope);
-    const labels = new Uint8Array(this.mem, x.engine_tele_labels(h), 4 * 25);
-    const active: string[] = [];
-    for (let i = 0; i < nActive; i++) active.push(fromUtf8(labels.subarray(i * 25 + 1, i * 25 + 1 + labels[i * 25])));
+    const block = new Float64Array(this.mem, p, telemetryLength(new Float64Array(this.mem, p, TELE_HEADER)));
+    const { t, nPh, nOr } = decodeTelemetry(block, new Uint8Array(this.mem, x.engine_tele_labels(h), TELE_LABELS));
     return {
       type: "telemetry",
-      t: { artic, phAreas, orAreas, phLen, orLen, pressureRms, flow, velumPort, glottalArea, glottalFlow, f0, voicing, pLung, outRms, noiseLevel, noiseNode, gate, clock, active },
+      t,
       load: this.load,
       body: this.body(),
       nPh,

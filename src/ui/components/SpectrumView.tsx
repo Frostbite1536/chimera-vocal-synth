@@ -5,8 +5,8 @@ import { sameBody } from "../body.ts";
 import { useStore } from "../store.ts";
 import { useModel } from "../useModel.ts";
 import { VoiceModel } from "../analysis.ts";
-import { V } from "../colors.ts";
-import { beam, beamPts, label, seg, type Pt } from "../render/vector.ts";
+import { TEXT, V } from "../colors.ts";
+import { beam, beamPts, label, LABEL_MIN, labelWidth, type Pt, seg } from "../render/vector.ts";
 
 const FMIN = 60, FMAX = 8000;
 const RANGE = 62; // dB shown
@@ -31,20 +31,23 @@ export function SpectrumView(props: { ring?: boolean }) {
     const tele = engine.latest && sameBody(engine.latest.body, st.body) ? engine.latest : null;
     const f0 = tele && tele.t.voicing > 0.3 ? tele.t.f0 : 0;
 
+    // the F0 label is written to the left of its marker: a frequency label under it gives way
+    const f0Text = `F0 ${Math.round(f0)}`;
+    const f0Left = f0 ? fx(f0) - 9 - labelWidth(ctx, f0Text, { size: LABEL_MIN, ls: 0.12 }) : 0;
     for (const f of [100, 200, 500, 1000, 2000, 5000]) {
       seg(ctx, fx(f), top, fx(f), bot, V.frame, 1);
-      if (!(f0 && Math.abs(fx(f) - fx(f0)) < 40)) label(ctx, f >= 1000 ? `${f / 1000}K` : String(f), fx(f), h - 6, { size: 9, color: V.blueMid, align: "center", ls: 0.1 });
+      if (!(f0 && fx(f) + 12 > f0Left && fx(f) - 12 < fx(f0) + 6)) label(ctx, f >= 1000 ? `${f / 1000}K` : String(f), fx(f), h - 6, { size: LABEL_MIN, color: TEXT.secondary, align: "center", ls: 0.1 });
     }
     for (const db of [-20, -40]) {
       seg(ctx, left, dbY(db), right, dbY(db), V.frame, 1, { dash: [2, 4] });
-      label(ctx, String(db), left - 6, dbY(db) + 3, { size: 8, color: V.blueDim, align: "right", ls: 0.05 });
+      label(ctx, String(db), left - 6, dbY(db) + 3, { size: LABEL_MIN, color: TEXT.secondary, align: "right", ls: 0.05 });
     }
     seg(ctx, left, bot, right, bot, V.blueDim, 1);
     if (ringRef.current) {
       const p = new Path2D();
       p.rect(fx(2400), top - 6, fx(3600) - fx(2400), bot - top + 6);
       beam(ctx, p, V.white, 1, { dash: [3, 4], alpha: 0.6 });
-      label(ctx, "RING", fx(3600) + 4, top + 4, { size: 9, color: V.white, ls: 0.16 });
+      label(ctx, "RING", fx(3600) + 4, top + 4, { size: LABEL_MIN, color: V.white, ls: 0.16 });
     }
 
     // the output, from the analyser: stems at the harmonics while voiced, else the whole curve
@@ -91,6 +94,10 @@ export function SpectrumView(props: { ring?: boolean }) {
     const env: Pt[] = [];
     for (let i = 0; i < tf.freqs.length; i++) if (tf.freqs[i] >= FMIN && tf.freqs[i] <= FMAX) env.push([fx(tf.freqs[i]), dbY(tf.db[i] - mx)]);
     beamPts(ctx, env, V.amber, 1.5, { hot: true });
+    // close formants (F1 and F2 of a back vowel) would write their names over each other: a name
+    // moves right of the one before it, its marker stays at its frequency
+    const fLabel = { size: LABEL_MIN, color: V.amber, align: "center", ls: 0.1 } as const;
+    let prevRight = -Infinity;
     tf.formants.slice(0, 3).forEach((F, i) => {
       let near = 0;
       for (let k = 0; k < tf.freqs.length; k++) if (Math.abs(tf.freqs[k] - F) < Math.abs(tf.freqs[near] - F)) near = k;
@@ -101,7 +108,10 @@ export function SpectrumView(props: { ring?: boolean }) {
       tri.lineTo(x, y);
       tri.closePath();
       beam(ctx, tri, V.amber, 1.2);
-      label(ctx, `F${i + 1}`, x, y - 12, { size: 10, color: V.amber, align: "center", ls: 0.1 });
+      const text = `F${i + 1}`, half = labelWidth(ctx, text, fLabel) / 2;
+      const lx = Math.max(x, prevRight + 4 + half);
+      prevRight = lx + half;
+      label(ctx, text, lx, y - 12, fLabel);
     });
     if (f0 > 0) {
       const x = fx(f0);
@@ -111,7 +121,7 @@ export function SpectrumView(props: { ring?: boolean }) {
       tri.lineTo(x, bot + 1);
       tri.closePath();
       beam(ctx, tri, V.green, 1.2);
-      label(ctx, `F0 ${Math.round(f0)}`, x - 9, bot + 13, { size: 9, color: V.green, align: "right", ls: 0.12 });
+      label(ctx, f0Text, x - 9, bot + 13, { size: LABEL_MIN, color: V.green, align: "right", ls: 0.12 });
     }
   });
   return <canvas ref={ref} className="instrument-canvas" aria-label="Output spectrum: harmonics, the vocal tract's resonances and its formants" role="img" />;

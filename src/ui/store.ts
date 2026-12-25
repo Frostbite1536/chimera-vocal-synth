@@ -1,13 +1,14 @@
 import { create } from "zustand";
 import { engine } from "../audio/AudioEngine.ts";
+import { inPlugin } from "../audio/pluginBridge.ts";
 import { DEFAULT_SOURCE, type VoiceSource } from "../wasm/engine.ts";
 import { NEUTRAL, restTip, type HumanArtic } from "../wasm/engine.ts";
 import { defaultF0, PRESETS, sameBody, type BodyMix } from "./body.ts";
 import { creatureById } from "../wasm/engine.ts";
 import type { ParamDef } from "../wasm/types.ts";
 import { BEAT_PRESETS, BASS_NOTE, beatReady, parseBeat, type BeatStep } from "../wasm/engine.ts";
-import { singNoteOn, singNoteOff, stopSinging, ensureDictionary } from "./singing.ts";
-import { stopSpeaking } from "./speech.ts";
+import { singNoteOn, singNoteOff, stopSinging } from "./singing.ts";
+import { stopSpeaking, cutSpeech } from "./speech.ts";
 import { connectMidi, disconnectMidi, type MidiStatus } from "./midi.ts";
 
 export type Mode = "play" | "speak" | "sing" | "bestiary" | "beatbox";
@@ -19,6 +20,10 @@ export interface BeatState {
   playing: boolean;
   /** preset the pattern came from (null once edited) */
   preset: string | null;
+  /** in the plugin: the sequencer follows the host's transport (the setting), it is doing so now, and the host's tempo */
+  follow: boolean;
+  following: boolean;
+  hostBpm: number;
 }
 
 export interface ViewOptions {
@@ -34,6 +39,10 @@ interface State {
   started: boolean;
   starting: boolean;
   startError: string | null;
+  /** the device couldn't keep up at 48 kHz: the voice runs at 32 kHz (see AudioEngine) */
+  lightAudio: boolean;
+  /** the device can't keep up even so: the voice breaks up or goes silent */
+  overloaded: boolean;
   /** the body shown; while the body pad is dragged it runs ahead of the voice (see previewBody) */
   body: BodyMix;
   source: VoiceSource;
@@ -65,6 +74,7 @@ interface State {
   toggleBeatStep: (i: number, id: string) => void;
   setBeatTempo: (v: { bpm?: number; swing?: number }) => void;
   setBeatPlaying: (on: boolean) => void;
+  setBeatFollow: (on: boolean) => void;
   loadBeatPreset: (name: string) => void;
   beatHit: (id: string) => void;
   setMic: (on: boolean) => void;
@@ -77,6 +87,8 @@ interface State {
   setArtic: (v: Partial<HumanArtic>, tipFree?: boolean) => void;
   setVolume: (v: number) => void;
   setHold: (h: boolean) => void;
+  /** Breathe: on (starting the audio first, if need be) or off */
+  toggleBreath: () => Promise<void>;
   /** a key went down (velocity 1..127; the on-screen keys send 96) */
   noteOn: (midi: number, velocity?: number) => void;
   noteOff: (midi: number) => void;
@@ -100,9 +112,28 @@ export function creatureKeyHz(midi: number, p: Pick<ParamDef, "min" | "max">): n
 }
 
 function updateGate(s: { hold: boolean; heldNotes: number[]; mode: Mode; keyCall: string | null }) {
+  if (inPlugin) {
+    // the keys' breath is Rust's, from whichever keys are down
+    engine.pluginHold(s.hold);
+    return;
+  }
   // keys that trigger calls leave the breath to the call; sung notes breathe by themselves
   const keysBreathe = !(s.mode === "bestiary" && s.keyCall) && s.mode !== "sing";
   engine.gate(s.hold || (keysBreathe && s.heldNotes.length > 0) ? 1 : 0);
+}
+
+/** Everything the voice plays from, sent to an engine that knows none of it (a new one). */
+function sendState(s: State) {
+  engine.setVolume(s.volume);
+  if (!sameBody(s.body, PRESETS.male)) engine.setBody(s.body);
+  engine.setSource(s.source);
+  engine.setArtic(s.artic, s.tipFree);
+  if (s.mode === "bestiary") engine.setCreature(s.creature, s.cparams[s.creature]);
+  if (s.mode === "beatbox") {
+    engine.setMic(s.mic);
+    engine.setBeat({ steps: s.beat.steps, bpm: s.beat.bpm, swing: s.beat.swing, playing: s.beat.playing });
+  }
+  updateGate(s);
 }
 
 let startPromise: Promise<void> | null = null;
@@ -115,12 +146,22 @@ let pressSerial = 0;
 const pressOf = new Map<number, number>();
 let session = 0;
 
+/**
+ * Per-tab voice settings, kept out of the other tabs. Play's Whisper is the one switch for
+ * voicing, and no other tab shows it: left on, Speak and Sing went voiceless with no way to tell
+ * why. Beatbox closes the jaw and lips to its ready pose, and the pose stayed after leaving.
+ */
+let whisperInPlay = false;
+let poseBeforeBeat: { artic: HumanArtic; tipFree: boolean } | null = null;
+
 const FIRST_BEAT = BEAT_PRESETS[0];
 
 export const useStore = create<State>((set, get) => ({
   started: false,
   starting: false,
   startError: null,
+  lightAudio: false,
+  overloaded: false,
   body: PRESETS.male,
   source: { ...DEFAULT_SOURCE },
   artic: (() => {
@@ -132,13 +173,29 @@ export const useStore = create<State>((set, get) => ({
   hold: false,
   heldNotes: [],
   view: { pressure: true, particles: true, grid: false, calipers: true, threeD: false },
-  mode: "play",
+  // the app opens on Sing: hearing a song is the quickest way in (the plugin opens there too)
+  mode: "sing",
   setMode: (m) => {
     const prev = get().mode;
     if (prev === m) return;
+    if (inPlugin) {
+      // Rust stops the notes and the breath when the mode changes, and applies Beatbox's posture
+      // on the audio thread without overwriting Play's host parameters
+      set({ mode: m, heldNotes: [], hold: false });
+      engine.pluginMode(m);
+      return;
+    }
     session++;
     // notes held across the switch would keep breathing into the other voice
     set({ mode: m, heldNotes: [] });
+    if (prev === "play" && !get().source.voiced) {
+      whisperInPlay = true;
+      get().setSource({ voiced: true });
+    }
+    if (m === "play" && whisperInPlay) {
+      whisperInPlay = false;
+      get().setSource({ voiced: false });
+    }
     // speech belongs to Speak: under a creature the human clock stops and it would resume later
     if (prev === "speak" || m === "bestiary") stopSpeaking();
     if ((prev === "bestiary") !== (m === "bestiary")) {
@@ -150,14 +207,16 @@ export const useStore = create<State>((set, get) => ({
     if (prev === "beatbox") {
       get().setBeatPlaying(false);
       engine.setMic(false);
+      if (poseBeforeBeat) get().setArtic(poseBeforeBeat.artic, poseBeforeBeat.tipFree);
+      poseBeforeBeat = null;
     }
     if (prev === "sing") stopSinging();
     // speech and song breathe by themselves: a held breath would drone under them
     if (m === "speak" || m === "sing") set({ hold: false });
-    if (m === "sing") ensureDictionary();
     if (m === "beatbox") {
       // a beatboxer waits with the jaw nearly closed; the sounds bring their own breath
       set({ hold: false });
+      poseBeforeBeat = { artic: get().artic, tipFree: get().tipFree };
       get().setArtic(beatReady(get().body));
       engine.setMic(get().mic);
     }
@@ -170,12 +229,12 @@ export const useStore = create<State>((set, get) => ({
     set({ keyCall: id, heldNotes: [] });
     updateGate(get());
   },
-  beat: { steps: parseBeat(FIRST_BEAT.text), bpm: FIRST_BEAT.bpm, swing: FIRST_BEAT.swing, playing: false, preset: FIRST_BEAT.name },
+  beat: { steps: parseBeat(FIRST_BEAT.text), bpm: FIRST_BEAT.bpm, swing: FIRST_BEAT.swing, playing: false, preset: FIRST_BEAT.name, follow: true, following: false, hostBpm: 0 },
   mic: true,
   bassNote: BASS_NOTE,
   setBeatSteps: (steps, preset = null) => {
     set((s) => ({ beat: { ...s.beat, steps, preset } }));
-    engine.setBeat({ steps });
+    engine.setBeat({ steps, preset });
   },
   toggleBeatStep: (i, id) => {
     const steps = get().beat.steps.slice();
@@ -189,6 +248,10 @@ export const useStore = create<State>((set, get) => ({
   setBeatPlaying: (on) => {
     if (on === get().beat.playing) return;
     set((s) => ({ beat: { ...s.beat, playing: on } }));
+    if (inPlugin) {
+      engine.setBeat({ playing: on });
+      return;
+    }
     if (!on) {
       engine.setBeat({ playing: false });
       return;
@@ -197,8 +260,14 @@ export const useStore = create<State>((set, get) => ({
       .start()
       .then(() => {
         const b = get().beat;
-        if (get().started && b.playing) engine.setBeat({ steps: b.steps, bpm: b.bpm, swing: b.swing, playing: true });
+        // the audio didn't start: the beat isn't playing, so its button offers Play (a retry), not Stop
+        if (!get().started) set((s) => ({ beat: { ...s.beat, playing: false } }));
+        else if (b.playing) engine.setBeat({ steps: b.steps, bpm: b.bpm, swing: b.swing, playing: true });
       });
+  },
+  setBeatFollow: (on) => {
+    set((s) => ({ beat: { ...s.beat, follow: on } }));
+    engine.pluginFollowHost(on);
   },
   loadBeatPreset: (name) => {
     const p = BEAT_PRESETS.find((x) => x.name === name);
@@ -215,7 +284,7 @@ export const useStore = create<State>((set, get) => ({
   },
   setMic: (on) => {
     set({ mic: on });
-    if (get().mode === "beatbox") engine.setMic(on);
+    if (inPlugin || get().mode === "beatbox") engine.setMic(on);
   },
   setCreature: (id) => {
     if (id === get().creature) return;
@@ -243,17 +312,7 @@ export const useStore = create<State>((set, get) => ({
       try {
         await engine.start();
         // anything set before audio existed was not delivered: send the whole state now
-        const s = get();
-        engine.setVolume(s.volume);
-        if (!sameBody(s.body, PRESETS.male)) engine.setBody(s.body);
-        engine.setSource(s.source);
-        engine.setArtic(s.artic, s.tipFree);
-        if (s.mode === "bestiary") engine.setCreature(s.creature, s.cparams[s.creature]);
-        if (s.mode === "beatbox") {
-          engine.setMic(s.mic);
-          engine.setBeat({ steps: s.beat.steps, bpm: s.beat.bpm, swing: s.beat.swing, playing: s.beat.playing });
-        }
-        updateGate(s);
+        sendState(get());
         set({ started: true, starting: false });
       } catch (e) {
         set({ starting: false, startError: e instanceof Error ? e.message : String(e) });
@@ -290,9 +349,24 @@ export const useStore = create<State>((set, get) => ({
     set({ hold: h });
     updateGate(get());
   },
+  toggleBreath: async () => {
+    if (get().hold) return get().setHold(false);
+    // on at once, so a second press while the audio starts turns it off again; switching tabs
+    // meanwhile clears it as any switch does (setMode)
+    get().setHold(true);
+    await get().start();
+    // the audio didn't start: nothing breathes, so the button offers Breathe (a retry) again
+    if (!get().started) get().setHold(false);
+  },
   noteOn: (midi, velocity = 96) => {
     const held = get().heldNotes.filter((n) => n !== midi).concat(midi);
     set({ heldNotes: held });
+    if (inPlugin) {
+      // new hum steps take the last key played
+      if (get().mode === "beatbox") set({ bassNote: midi });
+      engine.pluginNote(midi, true, velocity);
+      return;
+    }
     const s = get();
     const press = ++pressSerial;
     pressOf.set(midi, press);
@@ -324,6 +398,10 @@ export const useStore = create<State>((set, get) => ({
     pressOf.delete(midi);
     const held = get().heldNotes.filter((n) => n !== midi);
     set({ heldNotes: held });
+    if (inPlugin) {
+      engine.pluginNote(midi, false);
+      return;
+    }
     const s = get();
     if (s.mode === "sing") {
       singNoteOff(midi, s.body);
@@ -365,3 +443,16 @@ export const useStore = create<State>((set, get) => ({
     });
   },
 }));
+
+engine.onStatus(() => useStore.setState({ lightAudio: engine.light, overloaded: engine.overloaded }));
+// the lighter audio is a new engine: the phrase being sung or spoken is gone (the score was the
+// old engine's), and the rest is sent again. Text still waiting for the dictionary isn't stopped
+// (a slow device both rebuilds and waits longest for the download): arriving after this, it's
+// said on the new engine
+engine.onRebuilt(() => {
+  session++;
+  stopSinging();
+  cutSpeech();
+  useStore.setState({ heldNotes: [] });
+  sendState(useStore.getState());
+});
