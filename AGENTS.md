@@ -48,7 +48,8 @@ and the CLI) under a React UI. See the README.
   (including the beat sounds' gestures and the beat player), the tract geometry and the human
   airway's transfer functions re-bless; see `crates/chimera/tests/golden/README.md` for the rest.
 - **The classic voice is frozen**: `chimera-classic` in `crates/chimera-cli/Cargo.toml` is pinned by
-  rev; never tune it or bump the rev. Check: `cargo test -p chimera-cli --test voices`.
+  rev; never tune it or bump the rev. It reads `public/data/cmudict.txt.gz` as it is now: if that
+  changes, give classic its own copy. Check: `cargo test -p chimera-cli --test voices`.
 - **`*.generated.json` tables are regenerated (`chimera calibrate`, `tools/gen-*`), never edited.**
   Vowel calibration isn't bit-reproducible, so rerun it only when the formants should move.
 - **`src/wasm/chimera.wasm` is a gitignored build product.** After a Rust change, `bun test tests`

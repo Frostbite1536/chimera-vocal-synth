@@ -69,6 +69,31 @@ fn classic_is_byte_for_byte_the_fork_before_the_merge() {
     }
 }
 
+/// The mouth and word timings `speak` and `sing` print, as the CLI at a7aeba5 printed them (hashed
+/// without the objects' keys, whose order depends on the build, as above).
+#[test]
+fn classic_prints_the_mouth_and_words_it_did_before_the_merge() {
+    for (command, want) in COMMANDS.iter().zip([0x93630853523337de, 0xec8a0972c6baacd7]) {
+        let j: serde_json::Value = serde_json::from_slice(&render(command, &format!("mouth-{}", command[0]), &[]).0).unwrap();
+        let (m, c) = (&j["mouth"], &j["mouth"]["channels"]);
+        let printed = serde_json::json!([m["rate"], m["shapes"], m["track"], c["open"], c["round"], c["spread"], j["words"]]);
+        assert_eq!(hash(printed.to_string().as_bytes()), want, "{command:?}: {printed}");
+    }
+}
+
+#[test]
+fn the_dictionary_classic_reads_is_the_one_it_had_before_the_merge() {
+    let gz = std::fs::File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/../../public/data/cmudict.txt.gz")).unwrap();
+    let mut text = Vec::new();
+    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(gz), &mut text).unwrap();
+    assert_eq!(
+        hash(&text),
+        0xf2dce0f991ca4513,
+        "public/data/cmudict.txt.gz changed, and the classic voice reads it: give classic its own copy of the \
+         dictionary at a7aeba5 (crates/chimera-cli/src/classic.rs, `g2p`) and check that copy here"
+    );
+}
+
 #[test]
 fn the_voice_flag_is_read_like_the_other_flags() {
     // the last one wins
