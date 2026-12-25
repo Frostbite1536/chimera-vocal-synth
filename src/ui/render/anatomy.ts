@@ -84,7 +84,7 @@ const ECHO_AGES = [0.09, 0.06, 0.03];
  * and reaches back to -8.7 cm; each bound has a little air. (VIEW, profile.ts's tighter crop
  * around the airway, is the duet page's.)
  */
-const HEAD = { x0: -9.4, x1: VIEW.x1, y0: VIEW.y0, y1: 23.5 };
+export const HEAD = { x0: -9.4, x1: VIEW.x1, y0: VIEW.y0, y1: 23.5 };
 
 const smoothstep = (a: number, b: number, x: number): number => {
   const t = Math.max(0, Math.min(1, (x - a) / (b - a)));

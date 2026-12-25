@@ -14,8 +14,7 @@ import { ChoirTrack, type ChoirFile } from "../../show/choir.ts";
 import { Transport } from "../../show/transport.ts";
 import { getModel } from "../useModel.ts";
 import { VoiceModel } from "../analysis.ts";
-import { AnatomyRenderer, type ViewFlags } from "../render/anatomy.ts";
-import { VIEW } from "../render/profile.ts";
+import { AnatomyRenderer, HEAD, type ViewFlags } from "../render/anatomy.ts";
 import { Glow, label } from "../render/vector.ts";
 import { V } from "../colors.ts";
 import { ARTIC_KEYS, NEUTRAL } from "../../wasm/engine.ts";
@@ -40,9 +39,9 @@ async function fetchOk(url: string): Promise<Response> {
   return r;
 }
 
-/** the columns that make n heads (a profile is VIEW's shape, plus a label) largest in w × h */
+/** the columns that make n heads (a profile is HEAD's shape, plus a label) largest in w × h */
 export function choirColumns(n: number, w: number, h: number): number {
-  const hw = VIEW.x1 - VIEW.x0, hh = VIEW.y1 - VIEW.y0;
+  const hw = HEAD.x1 - HEAD.x0, hh = HEAD.y1 - HEAD.y0;
   let best = 1, bestScale = 0;
   for (let cols = 1; cols <= n; cols++) {
     const rows = Math.ceil(n / cols);
