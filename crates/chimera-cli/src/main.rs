@@ -12,6 +12,7 @@ mod speak;
 mod wav;
 
 use chimera::anatomy::human::{BODY_CHILD, BODY_FEMALE, BODY_MALE, BodyMix, HumanBody};
+use chimera::phonetics::syllables::Lang;
 use std::process::ExitCode;
 
 const USAGE: &str = "\
@@ -19,9 +20,15 @@ usage: chimera <command> [args] [--float]
 
   render speech  <out> [\"ipa / ipa\"] [male|female|child]
   render text    <out> [\"English text.\"] [male|female|child]
+  render turkish <out> [\"Türkçe metin.\"] [male|female|child]
+  render mandarin <out> [\"你好。\"] [male|female|child]
+  render spanish <out> [\"Texto español.\"] [male|female|child] [--dialect neutro|rioplatense|castellano]
+  render finnish <out> [\"Suomenkielinen teksti.\"] [male|female|child]
   render song    [outdir] [male|female|child]
   render notes   <in.json> <out> [male|female|child] [--artic tracks.json] [--tele voice.tele]
-                 (melody file; midi <= 0 is a rest; --artic also writes the articulators at 100 Hz)
+                 (melody file; midi <= 0 is a rest; \"lang\": \"tr\", \"es\" or \"fi\" reads Latin script accordingly;
+                 \"dialect\": \"neutro\", \"rioplatense\", or \"castellano\" selects Spanish;
+                 --artic also writes the articulators at 100 Hz)
   render beatbox [outdir] [preset name | pattern] [male|female|child] [bpm] [bars]
   render creature [creatureId] [outdir]
   render vowels  [male|female|child] [out]
@@ -30,10 +37,16 @@ usage: chimera <command> [args] [--float]
   call           <out.wav> --creature songbird|seal|alligator|elephant [--call <id>] | call --list
                  (each prints JSON: word timings and the mouth's shape and openness at 100 Hz,
                  for animating a face; melody.json is render notes' format)
+  syllables      \"lyrics\" [en|tr|es|fi] [--dialect neutro|rioplatense|castellano]
+                 (what the language front ends read: one JSON syllable per sung
+                 note; es/tr/fi read Latin script as Spanish, Turkish or Finnish)
   diagnose       [outdir]
   compare csd    [csd-dir] [outdir] [--songs a|b|all|en001a,…] [--body female] [--jobs n]
                  [--against earlier/score.json]  (score.json: distance to the singer, and the verdict)
-  calibrate vowels     [male|female|child|all] [--out file]
+  compare tsp    [tsp-dir] [outdir] [--speakers FA,MA,…] [--jobs n] [--dump]
+                 [--against earlier/score.json]  (distance to 23 real speakers, phone by phone)
+  calibrate vowels     [male|female|child|all] [--missing] [--out file]
+                       (--missing: fit only vowels the table lacks; existing entries stay untouched)
   calibrate consonants [--out file]
 
   licenses       (the notices of data built into this binary: the CMU Pronouncing Dictionary)
@@ -107,6 +120,10 @@ fn run(args: Vec<String>) -> Result<(), String> {
             match *kind {
                 "speech" => render::speech(&ctx, rest),
                 "text" => render::text(&ctx, rest),
+                "turkish" => render::turkish(&ctx, rest),
+                "mandarin" => render::mandarin(&ctx, rest),
+                "spanish" => render::spanish(&ctx, rest),
+                "finnish" => render::finnish(&ctx, rest),
                 "song" => render::song(&ctx, rest),
                 "notes" => render::notes(&ctx, rest),
                 "beatbox" => render::beatbox(&ctx, rest),
@@ -119,7 +136,33 @@ fn run(args: Vec<String>) -> Result<(), String> {
         ["sing", ..] => speak::sing(&args[1..]),
         ["call", ..] => speak::call(&args[1..]),
         ["compare", "csd", ..] => compare::csd(&ctx, &args[2..]),
+        ["compare", "tsp", ..] => compare::tsp::run(&ctx, &args[2..]),
         ["diagnose", ..] => diagnose::run(&ctx, &args[1..]),
+        ["syllables", text, ..] => {
+            let lang = match args.get(2).map(String::as_str) {
+                None => Lang::En,
+                // a dialect is Spanish, so the flag may stand in for the language positional
+                Some("--dialect") => Lang::Es,
+                Some("en") => Lang::En,
+                Some("tr") => Lang::Tr,
+                Some("es") => Lang::Es,
+                Some("fi") => Lang::Fi,
+                Some(l) => return Err(format!("no front end for {l}: en, tr, es or fi")),
+            };
+            // options start after the positionals: the lyrics argument may itself be "--dialect"
+            let first_option = if args.get(2).map(String::as_str) == Some("--dialect") { 2 } else { 3 };
+            // a dialect is Spanish; for en/tr/fi `--dialect` is ignored, not rejected
+            let dialect = match lang {
+                Lang::Es => match args.iter().enumerate().skip(first_option).find(|(_, x)| *x == "--dialect") {
+                    None => None,
+                    Some((i, _)) => Some(render::spanish_dialect(
+                        args.get(i + 1).ok_or("--dialect needs neutro, rioplatense, or castellano")?,
+                    )?),
+                },
+                _ => None,
+            };
+            render::sung_lyrics_dialect(text, lang, dialect).and_then(|s| serde_json::to_string(&s).map_err(|e| e.to_string())).map(|j| println!("{j}"))
+        }
         ["calibrate", "vowels", ..] => calibrate::vowels(&args[2..]),
         ["calibrate", "consonants", ..] => calibrate::consonants(&args[2..]),
         ["licenses", ..] => {

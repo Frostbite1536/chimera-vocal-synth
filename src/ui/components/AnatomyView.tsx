@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from "react";
+import { recording } from "../../song/record.ts";
 import { AnatomyRenderer, type FaceView, type HandleId, type Slot } from "../render/anatomy.ts";
 import { Glow } from "../render/vector.ts";
 import { engine } from "../../audio/AudioEngine.ts";
+import { currentRevision, inPlugin } from "../../audio/pluginBridge.ts";
 import { sameBody } from "../body.ts";
 import { useStore } from "../store.ts";
 import { VoiceModel } from "../analysis.ts";
 import { useModel } from "../useModel.ts";
+import { cssScale } from "../useCanvas.ts";
 import { V } from "../colors.ts";
 import type { HumanArtic, HumanFrame } from "../../wasm/types.ts";
 import type { TelemetryMessage } from "../../worklet/protocol.ts";
@@ -58,11 +61,24 @@ export function AnatomyView(props: { slots?: SlotsFn; info?: InfoFn; showFormant
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const model = useModel();
+  const mode = useStore((s) => s.mode);
+  /** In the plugin, posture edits apply only in Play: keep the face read-only in Sing, Speak and
+   *  Beatbox so drags can't silently rewrite Play's host parameters or DAW automation lanes. */
+  const interactive = !inPlugin || mode === "play";
+  const interactiveRef = useRef(interactive);
+  interactiveRef.current = interactive;
   const [hover, setHover] = useState<HandleId | null>(null);
-  const dragRef = useRef<{ id: HandleId; start: { x: number; y: number }; artic: HumanArtic } | null>(null);
+  const dragRef = useRef<{ id: HandleId; start: { x: number; y: number }; artic: HumanArtic; rev: number } | null>(null);
   const hoverRef = useRef<HandleId | null>(null);
   hoverRef.current = hover;
   const rendererRef = useRef<AnatomyRenderer | null>(null);
+
+  useEffect(() => {
+    if (!interactive) {
+      dragRef.current = null;
+      setHover(null);
+    }
+  }, [interactive]);
 
   useEffect(() => {
     const canvas = canvasRef.current!;
@@ -102,12 +118,16 @@ export function AnatomyView(props: { slots?: SlotsFn; info?: InfoFn; showFormant
         const f = m.frame(a);
         if (++fTick % 4 === 0 || formants.length === 0) formants = m.transfer(a).formants;
         const info = infoRef.current(m, f, tele);
+        // recording a clip: the head without the measurements
+        const clean = recording.on;
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         ctx.globalCompositeOperation = "source-over";
         ctx.fillStyle = "#000";
         ctx.fillRect(0, 0, canvas.width, canvas.height);
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        r.draw(ctx, m, f, a, tele, st.view, { hover: hoverRef.current, drag: dragRef.current?.id ?? null, dt, formants: formantsRef.current ? formants : [], slots: slotsRef.current(m, a, f, formants, tele), info: info.map((s) => s.toUpperCase()) });
+        cssScale(ctx, w, h);
+        const view = clean ? { ...st.view, calipers: false, grid: false } : st.view;
+        const canEdit = interactiveRef.current;
+        r.draw(ctx, m, f, a, tele, view, { hover: canEdit ? hoverRef.current : null, drag: canEdit ? (dragRef.current?.id ?? null) : null, showHandles: canEdit, dt, formants: formantsRef.current && !clean ? formants : [], slots: clean ? [] : slotsRef.current(m, a, f, formants, tele), info: clean ? [] : info.map((s) => s.toUpperCase()) });
         overlayRef.current?.(ctx, r, m, f, a, { w, h, dt });
         glow.apply(canvas, ctx, dpr);
       }
@@ -143,17 +163,24 @@ export function AnatomyView(props: { slots?: SlotsFn; info?: InfoFn; showFormant
   };
 
   const onDown = (e: React.PointerEvent) => {
+    if (!interactiveRef.current) return;
     const id = pick(e);
     if (!id) return;
     const r = rendererRef.current!;
     const rect = canvasRef.current!.getBoundingClientRect();
     const p = r.toBody(e.clientX - rect.left, e.clientY - rect.top);
     (e.target as Element).setPointerCapture(e.pointerId);
-    dragRef.current = { id, start: p, artic: { ...useStore.getState().artic } };
+    const st = useStore.getState();
+    dragRef.current = { id, start: p, artic: { ...st.artic }, rev: currentRevision() };
     e.preventDefault();
+    // A grab starts the audio, as the start overlay over the face did (until 704ed2c). The engine
+    // is what keeps the tongue out of the palate and makes the sound: without it a drag moved only
+    // the drawing, through the skull, in silence. In Play it breathes, as that overlay's button did.
+    if (!st.started) void (st.mode === "play" && !st.hold ? st.toggleBreath() : st.start());
   };
 
   const onMove = (e: React.PointerEvent) => {
+    if (!interactiveRef.current) return;
     const d = dragRef.current;
     const r = rendererRef.current;
     const m = model.current;
@@ -162,7 +189,12 @@ export function AnatomyView(props: { slots?: SlotsFn; info?: InfoFn; showFormant
       if (id !== hover) setHover(id);
       return;
     }
-    if (!r || !m) return;
+    if (d.rev !== currentRevision()) {
+      dragRef.current = null;
+      return;
+    }
+    // until the audio runs nothing keeps the tongue in the mouth: the drag waits (or a failed start)
+    if (!r || !m || !useStore.getState().started) return;
     const rect = canvasRef.current!.getBoundingClientRect();
     const p = r.toBody(e.clientX - rect.left, e.clientY - rect.top);
     const t = m.tract;
@@ -204,12 +236,13 @@ export function AnatomyView(props: { slots?: SlotsFn; info?: InfoFn; showFormant
   };
 
   const onDouble = (e: React.MouseEvent) => {
+    if (!interactiveRef.current) return;
     const id = pick(e as unknown as React.PointerEvent);
     if (id === "tip") useStore.getState().setArtic({}, true);
   };
 
   return (
-    <div ref={wrapRef} className="anatomy" data-hover={hover ?? undefined}>
+    <div ref={wrapRef} className="anatomy" data-hover={interactive ? (hover ?? undefined) : undefined}>
       <canvas
         ref={canvasRef}
         onPointerDown={onDown}
@@ -217,7 +250,7 @@ export function AnatomyView(props: { slots?: SlotsFn; info?: InfoFn; showFormant
         onPointerUp={onUp}
         onPointerCancel={onUp}
         onDoubleClick={onDouble}
-        aria-label="Vocal tract cross-section. Drag the tongue, tongue tip, jaw, lips, soft palate or larynx handles."
+        aria-label={interactive ? "Vocal tract cross-section. Drag the tongue, tongue tip, jaw, lips, soft palate or larynx handles." : "Vocal tract cross-section."}
         role="img"
       />
     </div>

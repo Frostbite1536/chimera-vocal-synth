@@ -13,7 +13,10 @@ use chimera::phonetics::beatbox::{self, BeatStep};
 use chimera::phonetics::planner::{self, PhraseInput, PlanOptions};
 use chimera::phonetics::sing::{self, MelismaOptions, NoteOnOptions, SongOptions, SungNote};
 use chimera::phonetics::english::EnglishG2P;
-use chimera::phonetics::{Segment, Syllable, ipa, songs, syllables, vowel_data};
+use chimera::phonetics::mandarin::MandarinLexicon;
+use chimera::phonetics::spanish::SpanishG2P;
+use chimera::phonetics::syllables::{Lang, lyrics_in};
+use chimera::phonetics::{Segment, Syllable, finnish, ipa, songs, turkish, vowel_data};
 use chimera::voice::human_airway::HumanAirway;
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -34,6 +37,8 @@ struct State {
     next_model: usize,
     /// the page's English G2P (one dictionary, loaded once)
     g2p: EnglishG2P,
+    /// the Mandarin front end's lexicon (loaded once, when lyrics first need it)
+    mandarin: MandarinLexicon,
 }
 
 thread_local! {
@@ -59,6 +64,18 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// Apply a request's `dialect` (a preset name: neutro, rioplatense, castellano) to a Spanish G2P.
+/// One place instead of repeating the parsing; absent/null keeps the neutral default.
+fn apply_dialect(es: &mut SpanishG2P, req: &Value) -> Result<(), String> {
+    if let Some(d) = req.get("dialect").filter(|d| !d.is_null()) {
+        let name = d.as_str().ok_or("dialect: expected a preset name (neutro, rioplatense, castellano)")?;
+        let preset = chimera::phonetics::spanish::dialect_preset(name)
+            .ok_or_else(|| format!("dialect: unknown preset {name:?}"))?;
+        es.set_dialect(preset);
+    }
+    Ok(())
+}
+
 fn to_json<T: serde::Serialize>(v: &T) -> Res {
     serde_json::to_value(v).map_err(|e| e.to_string())
 }
@@ -78,7 +95,7 @@ fn dispatch(st: &mut State, req: &Value) -> Res {
             // the main-thread mirror of the worklet's airway: same topology and node counts
             let body: BodyMix = arg(req, "body")?;
             let fs: f64 = arg(req, "sampleRate")?;
-            let m = if fs > 60000.0 { 1.0 } else { 2.0 };
+            let m = chimera::voice::human_voice::oversample_for(fs) as f64;
             let i = match st.models.iter().position(|x| x.body == body && x.fs == fs * m) {
                 Some(i) => i,
                 None => {
@@ -132,13 +149,74 @@ fn dispatch(st: &mut State, req: &Value) -> Res {
         }
         // ---------------------------------------------------------------- text → phonemes
         "tokenizeIpa" => to_json(&ipa::tokenize_ipa(&arg::<String>(req, "text")?)),
+        // what tokenizeIpa leaves out of the text without a word: { unknown, noSound, ignoredMarks }
+        "skippedIpa" => to_json(&ipa::skipped_ipa(&arg::<String>(req, "text")?)),
         "g2pLoad" => {
             st.g2p.load_dict(&arg::<String>(req, "text")?);
             Ok(json!(true))
         }
-        "g2pPhrases" => to_json(&st.g2p.to_phrases(&arg::<String>(req, "text")?)),
-        "g2pWord" => to_json(&st.g2p.word(&arg::<String>(req, "word")?, arg::<Option<bool>>(req, "reduce")?.unwrap_or(true))),
-        "lyricsToSyllables" => to_json(&syllables::lyrics_to_syllables(&arg::<String>(req, "text")?, &st.g2p)),
+        "g2pPhrases" => {
+            let text = arg::<String>(req, "text")?;
+            let lang = arg::<Option<Lang>>(req, "lang")?.unwrap_or_default();
+            let phrases = match lang {
+                Lang::En => st.g2p.to_phrases(&text),
+                Lang::Tr => turkish::to_phrases(&text),
+                Lang::Es => {
+                    let mut es = SpanishG2P::new();
+                    apply_dialect(&mut es, req)?;
+                    es.to_phrases(&text)
+                }
+                Lang::Fi => finnish::to_phrases(&text),
+            };
+            to_json(&phrases)
+        }
+        "g2pWord" => {
+            let word = arg::<String>(req, "word")?;
+            let reduce = arg::<Option<bool>>(req, "reduce")?.unwrap_or(true);
+            let lang = arg::<Option<Lang>>(req, "lang")?.unwrap_or_default();
+            match lang {
+                Lang::En => to_json(&st.g2p.word(&word, reduce)),
+                Lang::Tr => to_json(&turkish::word(&word, true)),
+                Lang::Es => {
+                    let mut es = SpanishG2P::new();
+                    apply_dialect(&mut es, req)?;
+                    to_json(&es.word(&word, reduce))
+                }
+                Lang::Fi => to_json(&finnish::word(&word)),
+            }
+        }
+        "zhLoad" => {
+            st.mandarin.load(&arg::<String>(req, "text")?);
+            Ok(json!(true))
+        }
+        // every built-in front end: pinyin, English, Turkish, Spanish or Finnish (`lang`, the
+        // language of Latin-script words; unset: English), Korean, Russian, and Mandarin once its
+        // lexicon is loaded
+        "lyricsToSyllables" => {
+            let text = arg::<String>(req, "text")?;
+            let lang = arg::<Option<Lang>>(req, "lang")?.unwrap_or_default();
+            if lang == Lang::Es {
+                let mut es = SpanishG2P::new();
+                apply_dialect(&mut es, req)?;
+                to_json(&lyrics_in(&text, &es, &st.mandarin, lang))
+            } else {
+                to_json(&lyrics_in(&text, &st.g2p, &st.mandarin, lang))
+            }
+        }
+        // Turkish and Finnish need no dictionary: their spelling rules are the G2P
+        "trPhrases" => to_json(&turkish::to_phrases(&arg::<String>(req, "text")?)),
+        "fiPhrases" => to_json(&finnish::to_phrases(&arg::<String>(req, "text")?)),
+        // Speak's text, split into script runs (speak.rs): Han characters (once the lexicon is
+        // loaded) and lines of toned pinyin are Mandarin, other Latin words and numbers the chip's
+        // (Spanish with the request's `dialect`)
+        "speakPhrases" => {
+            let mut es = SpanishG2P::new();
+            apply_dialect(&mut es, req)?;
+            to_json(&chimera::phonetics::speak::to_phrases(&arg::<String>(req, "text")?, arg::<Option<Lang>>(req, "lang")?.unwrap_or_default(), &st.g2p, &es, &st.mandarin))
+        }
+        // whether Speak reads Mandarin in the text with the chip `lang` (Han characters, or a line
+        // of toned pinyin)
+        "zhText" => to_json(&chimera::phonetics::speak::is_mandarin_text(&arg::<String>(req, "text")?, arg::<Option<Lang>>(req, "lang")?.unwrap_or_default())),
         // ---------------------------------------------------------------- creatures
         "creaturePreview" => {
             let id: String = arg(req, "id")?;
