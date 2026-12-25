@@ -15,7 +15,7 @@ import { Transport } from "../../show/transport.ts";
 import { getModel } from "../useModel.ts";
 import { VoiceModel } from "../analysis.ts";
 import { AnatomyRenderer, HEAD, type ViewFlags } from "../render/anatomy.ts";
-import { Glow, label } from "../render/vector.ts";
+import { Glow, label, labelWidth } from "../render/vector.ts";
 import { V } from "../colors.ts";
 import { ARTIC_KEYS, NEUTRAL } from "../../wasm/engine.ts";
 import type { BodyMix } from "../../wasm/types.ts";
@@ -52,6 +52,18 @@ export function choirColumns(n: number, w: number, h: number): number {
     }
   }
   return best;
+}
+
+const NAME = { size: 9, ls: 0.1 };
+
+/** a voice's name in w px: its part loses letters, never its number ("SOPRANO 10" → "SOP 10") */
+function fitName(ctx: CanvasRenderingContext2D, name: string, w: number): string {
+  const [, part, n] = /^(.*?)(\s*\d*)$/.exec(name)!;
+  for (let k = part.length; k > 0; k--) {
+    const s = part.slice(0, k).trimEnd() + n;
+    if (labelWidth(ctx, s, NAME) <= w) return s;
+  }
+  return "";
 }
 
 export function ChoirPage(props: { id: string }) {
@@ -130,6 +142,7 @@ function ChoirCanvas(props: { track: ChoirTrack; transport: Transport }) {
     const values = new Float64Array(track.meta.channels.length);
     const artic = new Float64Array(ARTIC_KEYS.length);
     let w = 0, h = 0, dpr = 1, cols = 1, cw = 1, ch = 1;
+    let names: string[] = [];
     const fit = () => {
       const b = wrap.getBoundingClientRect();
       dpr = Math.min(1.5, window.devicePixelRatio || 1);
@@ -141,7 +154,9 @@ function ChoirCanvas(props: { track: ChoirTrack; transport: Transport }) {
       cw = w / cols;
       ch = h / Math.ceil(voices.length / cols);
       for (const r of heads) r.resize(cw, Math.max(1, ch - LABEL_H));
+      names = voices.map((v) => fitName(ctx, v.name.toUpperCase(), cw - 8));
     };
+    document.fonts.ready.then(fit); // the names are measured in the label font
     const ro = new ResizeObserver(fit);
     ro.observe(wrap);
     let raf = 0;
@@ -180,7 +195,7 @@ function ChoirCanvas(props: { track: ChoirTrack; transport: Transport }) {
             ctx.fillRect(x, y + LABEL_H, cw, ch - LABEL_H);
           }
           const vv = voices[v];
-          label(ctx, vv.name.toUpperCase(), x + 4, y + LABEL_H - 3, { size: 9, color: GROUP_COLOUR[vv.group] ?? V.blue, ls: 0.1, alpha: 0.6 + 0.4 * lit });
+          label(ctx, names[v], x + 4, y + LABEL_H - 3, { ...NAME, color: GROUP_COLOUR[vv.group] ?? V.blue, alpha: 0.6 + 0.4 * lit });
         }
         glow.apply(canvas, ctx, dpr);
       }
