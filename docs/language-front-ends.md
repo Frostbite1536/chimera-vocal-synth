@@ -372,7 +372,7 @@ Every front end writes the same thing, one sung syllable per sounding note:
 - `wordEnd` and `phraseEnd` may be left out (false).
 
 Any front end's output can be frozen to JSON, edited and sung with `"syllables"` instead of
-`"lyrics"`, in `render notes` and duet melody files. Use it to fix a reading
+`"lyrics"`, in `render notes --voice natural` and duet melody files. Use it to fix a reading
 by hand, or to sing a language that has no front end yet.
 
 ## Pitch bends
@@ -420,8 +420,8 @@ leaving nothing to guess from.
 - **Material:** public-domain texts: two Tang poems (静夜思, 春晓), the folk song 아리랑, Harvard
   sentences. `--text lang:file` sings your own lines; `tools/asr/probes/` has lines dense in one
   contrast each. Material dense in what a change touches is the only way to see it.
-- **Rendering:** through CHIMERA's own front ends (`render notes` with lyrics), one note per
-  syllable on one generated tune, a breath between lines, in the male and female voices.
+- **Rendering:** through CHIMERA's own front ends (`render notes --voice natural` with lyrics), one
+  note per syllable on one generated tune, a breath between lines, in the male and female voices.
   A language whose script no front end reads yet is skipped.
 - **Judge:** SenseVoice-Small (sherpa-onnx), one sung line at a time. It's CTC, so it can't
   hallucinate a loop.

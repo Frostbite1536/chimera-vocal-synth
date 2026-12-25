@@ -22,6 +22,8 @@ and the CLI) under a React UI. See the README.
 
 - `crates/chimera/`: the engine (no I/O). `crates/chimera-wasm/`: the browser's C ABI.
   `crates/chimera-cli/`: `chimera render | compare csd | compare tsp | diagnose | calibrate`.
+  Its `speak`, `sing` and `render notes` have two engines, `--voice classic|natural`: `classic.rs`
+  (the default, the fork's old engine) and `crates/chimera/`.
   `crates/chimera-plugin/`: CLAP, VST3 and AU (`docs/plugin.md`).
 - `src/wasm/`: the UI's facade over the engine. `src/worklet/`: the AudioWorklet. `src/ui/`: React
   and the canvas renderers. `src/song/`: Sing's tunes, fitting words to them, clip recording.
@@ -45,6 +47,8 @@ and the CLI) under a React UI. See the README.
   `CHIMERA_BLESS=1 cargo test --workspace --no-fail-fast`, run twice. Human-voice audio, plans
   (including the beat sounds' gestures and the beat player), the tract geometry and the human
   airway's transfer functions re-bless; see `crates/chimera/tests/golden/README.md` for the rest.
+- **The classic voice is frozen**: `chimera-classic` in `crates/chimera-cli/Cargo.toml` is pinned by
+  rev; never tune it or bump the rev. Check: `cargo test -p chimera-cli --test voices`.
 - **`*.generated.json` tables are regenerated (`chimera calibrate`, `tools/gen-*`), never edited.**
   Vowel calibration isn't bit-reproducible, so rerun it only when the formants should move.
 - **`src/wasm/chimera.wasm` is a gitignored build product.** After a Rust change, `bun test tests`

@@ -220,6 +220,16 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "chimera"
+version = "0.1.0"
+source = "git+https://github.com/Frostbite1536/chimera-vocal-synth?rev=a7aeba59fcdbf3c7da2a8f5b1899e109c81c3c80#a7aeba59fcdbf3c7da2a8f5b1899e109c81c3c80"
+dependencies = [
+ "libm",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "chimera"
 version = "0.2.4"
 dependencies = [
  "flate2",
@@ -233,7 +243,8 @@ dependencies = [
 name = "chimera-cli"
 version = "0.2.4"
 dependencies = [
- "chimera",
+ "chimera 0.1.0",
+ "chimera 0.2.4",
  "flate2",
  "serde",
  "serde_json",
@@ -243,7 +254,7 @@ dependencies = [
 name = "chimera-plugin"
 version = "0.2.4"
 dependencies = [
- "chimera",
+ "chimera 0.2.4",
  "clap-sys",
  "clap-wrapper",
  "flate2",
@@ -263,7 +274,7 @@ dependencies = [
 name = "chimera-wasm"
 version = "0.2.4"
 dependencies = [
- "chimera",
+ "chimera 0.2.4",
  "serde",
  "serde_json",
 ]

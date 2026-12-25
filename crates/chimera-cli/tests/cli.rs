@@ -391,6 +391,11 @@ fn compare_csd_refuses_an_unmapped_phoneme() {
 
 #[test]
 fn render_notes_artic_tracks_follow_the_sound_without_changing_it() {
+    artic_tracks_follow_the_sound("classic");
+    artic_tracks_follow_the_sound("natural");
+}
+
+fn artic_tracks_follow_the_sound(voice: &str) {
     let melody = tmp("melody.json");
     std::fs::write(
         &melody,
@@ -398,8 +403,8 @@ fn render_notes_artic_tracks_follow_the_sound_without_changing_it() {
     )
     .unwrap();
     let (plain, tracked, tracks) = (tmp("notes-plain"), tmp("notes-tracked"), tmp("notes-artic.json"));
-    chimera(&["render", "notes", &melody, &plain, "female"]);
-    let stdout = chimera(&["render", "notes", &melody, &tracked, "female", "--artic", &tracks]);
+    chimera(&["render", "notes", &melody, &plain, "female", "--voice", voice]);
+    let stdout = chimera(&["render", "notes", &melody, &tracked, "female", "--voice", voice, "--artic", &tracks]);
     let a = std::fs::read(format!("{plain}.wav")).unwrap();
     let b = std::fs::read(format!("{tracked}.wav")).unwrap();
     assert!(a == b, "--artic changed the sound");
@@ -435,7 +440,7 @@ fn render_notes_sings_a_front_ends_syllables_without_lyrics() {
     });
     std::fs::write(&melody, j.to_string()).unwrap();
     let (stem, tracks) = (tmp("notes-syllables"), tmp("notes-syllables-artic.json"));
-    let stdout = chimera(&["render", "notes", &melody, &stem, "female", "--artic", &tracks]);
+    let stdout = chimera(&["render", "notes", &melody, &stem, "female", "--artic", &tracks, "--voice", "natural"]);
     assert!(stdout.contains("3 notes"), "{stdout}");
     let t: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&tracks).unwrap()).unwrap();
     let keys: Vec<&str> = t["keys"].as_array().unwrap().iter().map(|k| k.as_str().unwrap()).collect();
@@ -458,7 +463,7 @@ fn the_cli_reads_russian_lyrics() {
     let melody = tmp("melody-russian.json");
     let j = serde_json::json!({ "bpm": 120, "lyrics": "молоко́", "notes": [[60, 1], [62, 1], [64, 2]] });
     std::fs::write(&melody, j.to_string()).unwrap();
-    let stdout = chimera(&["render", "notes", &melody, &tmp("notes-russian"), "male"]);
+    let stdout = chimera(&["render", "notes", &melody, &tmp("notes-russian"), "male", "--voice", "natural"]);
     assert!(stdout.contains("3 notes"), "{stdout}");
 }
 
@@ -467,12 +472,17 @@ fn render_notes_reads_chinese_lyrics_through_the_mandarin_front_end() {
     // the bundled lexicon (public/data/mandarin.txt.gz): one note per character, 银行 as yin2 hang2
     let melody = tmp("melody-zh.json");
     std::fs::write(&melody, r#"{"bpm": 120, "t0": 0, "lyrics": "我爱银行，你好", "notes": [[60,1],[62,1],[64,1],[65,1],[64,1],[62,2]]}"#).unwrap();
-    let stdout = chimera(&["render", "notes", &melody, &tmp("notes-zh"), "male"]);
+    let stdout = chimera(&["render", "notes", &melody, &tmp("notes-zh"), "male", "--voice", "natural"]);
     assert!(stdout.contains("6 notes"), "{stdout}");
 }
 
 #[test]
 fn render_notes_tele_records_the_live_telemetry_without_changing_the_sound() {
+    tele_records_the_live_telemetry("classic");
+    tele_records_the_live_telemetry("natural");
+}
+
+fn tele_records_the_live_telemetry(voice: &str) {
     let melody = tmp("tele-melody.json");
     std::fs::write(
         &melody,
@@ -480,9 +490,9 @@ fn render_notes_tele_records_the_live_telemetry_without_changing_the_sound() {
     )
     .unwrap();
     let (plain, tracked, tele, tracks) = (tmp("tele-plain"), tmp("tele-tracked"), tmp("voice.tele"), tmp("tele-artic.json"));
-    chimera(&["render", "notes", &melody, &plain, "female"]);
+    chimera(&["render", "notes", &melody, &plain, "female", "--voice", voice]);
     // both recordings at once: each keeps its own cadence
-    let stdout = chimera(&["render", "notes", &melody, &tracked, "female", "--tele", &tele, "--artic", &tracks]);
+    let stdout = chimera(&["render", "notes", &melody, &tracked, "female", "--voice", voice, "--tele", &tele, "--artic", &tracks]);
     let a = std::fs::read(format!("{plain}.wav")).unwrap();
     let b = std::fs::read(format!("{tracked}.wav")).unwrap();
     assert!(a == b, "--tele changed the sound");
@@ -525,10 +535,15 @@ fn render_notes_tele_records_the_live_telemetry_without_changing_the_sound() {
 
 #[test]
 fn speak_writes_a_clip_and_prints_its_word_timings_and_mouth_track() {
+    speak_writes_a_clip("classic");
+    speak_writes_a_clip("natural");
+}
+
+fn speak_writes_a_clip(voice: &str) {
     let a = tmp("speak-a.wav");
     let b = tmp("speak-b.wav");
     let run = |path: &str| -> serde_json::Value {
-        let stdout = chimera(&["speak", path, "--text", "Five thousand dollars.", "--body", "female"]);
+        let stdout = chimera(&["speak", path, "--text", "Five thousand dollars.", "--body", "female", "--voice", voice]);
         serde_json::from_str(stdout.trim()).expect("one JSON object")
     };
     let first = run(&a);
@@ -610,7 +625,7 @@ fn the_cli_reads_spanish_lyrics_in_three_dialects() {
     });
     std::fs::write(&melody, j.to_string()).unwrap();
     let stem = tmp("notes-es");
-    let stdout = chimera(&["render", "notes", &melody, &stem, "male"]);
+    let stdout = chimera(&["render", "notes", &melody, &stem, "male", "--voice", "natural"]);
     assert!(stdout.contains("8 notes"), "{stdout}");
     assert!(std::fs::read(format!("{stem}.wav")).unwrap().starts_with(b"RIFF"));
 
@@ -632,14 +647,14 @@ fn render_notes_reads_lang_and_dialect_only_for_lyrics() {
             "notes": [[60, 1]], "syllables": syllables,
         });
         std::fs::write(&melody, j.to_string()).unwrap();
-        let stdout = chimera(&["render", "notes", &melody, &tmp(&format!("notes-syllables-{name}")), "male"]);
+        let stdout = chimera(&["render", "notes", &melody, &tmp(&format!("notes-syllables-{name}")), "male", "--voice", "natural"]);
         assert!(stdout.contains("1 notes"), "{name}: {stdout}");
     }
 
     // an English notes file may carry "dialect": "us"; it renders as on main
     let melody = tmp("melody-en-dialect.json");
     std::fs::write(&melody, r#"{"bpm": 120, "t0": 0, "lang": "en", "dialect": "us", "lyrics": "hello", "notes": [[60, 1], [62, 1]]}"#).unwrap();
-    let stdout = chimera(&["render", "notes", &melody, &tmp("notes-en-dialect"), "male"]);
+    let stdout = chimera(&["render", "notes", &melody, &tmp("notes-en-dialect"), "male", "--voice", "natural"]);
     assert!(stdout.contains("2 notes"), "{stdout}");
 }
 

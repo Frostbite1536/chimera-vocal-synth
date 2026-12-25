@@ -4,7 +4,7 @@
 //! `mouth.shapes` per 10 ms; `mouth.channels`, how open, round and spread, base-36 per 10 ms)
 //! and, for speech and song, the clip-relative `[start, end)` of each whitespace word. The
 //! rendering and the mouth are the engine's (`chimera::lipsync`); this file reads arguments and
-//! writes files.
+//! writes files. `speak` and `sing` take `--voice classic|natural` (main.rs), the engine to use.
 //!
 //! - `speak <out.wav> --text "…" [--body male|female|child]`: English text, the `render text`
 //!   plan, cut after its silent tail.
@@ -15,7 +15,7 @@
 //!   beak or jaw as the mouth (`rest` or `open`). `call --list` prints the creatures' calls.
 
 use crate::render::g2p;
-use crate::{FS, wav};
+use crate::{FS, Voice, classic, wav};
 use chimera::lipsync::{self, Melody};
 use serde_json::{Value, json};
 
@@ -47,23 +47,44 @@ fn flag<'a>(values: &[(&str, &'a str)], name: &str) -> Option<&'a str> {
 }
 
 /// `speak <out.wav> --text "…" [--body male|female|child]`
-pub fn speak(a: &[String]) -> Result<(), String> {
-    const USE: &str = "speak <out.wav> --text \"English text.\" [--body male|female|child]";
+pub fn speak(voice: Voice, a: &[String]) -> Result<(), String> {
+    const USE: &str = "speak <out.wav> --text \"English text.\" [--body male|female|child] [--voice classic|natural]";
     let (out, v) = parse(a, USE, &["--text", "--body"])?;
     let (Some(out), Some(text)) = (out, flag(&v, "--text")) else { return Err(USE.to_string()) };
-    let spoken = lipsync::speak(&g2p()?, text, flag(&v, "--body").unwrap_or("male"), FS)?;
-    write(out, &spoken.take.pcm, spoken.to_json())
+    let body = flag(&v, "--body").unwrap_or("male");
+    match voice {
+        Voice::Classic => {
+            let spoken = classic::lipsync::speak(&classic::g2p()?, text, body, FS)?;
+            write(out, &spoken.take.pcm, spoken.to_json())
+        }
+        Voice::Natural => {
+            let spoken = lipsync::speak(&g2p()?, text, body, FS)?;
+            write(out, &spoken.take.pcm, spoken.to_json())
+        }
+    }
 }
 
 /// `sing <out.wav> --melody melody.json [--body male|female|child]`
-pub fn sing(a: &[String]) -> Result<(), String> {
-    const USE: &str = "sing <out.wav> --melody melody.json [--body male|female|child]";
+pub fn sing(voice: Voice, a: &[String]) -> Result<(), String> {
+    const USE: &str = "sing <out.wav> --melody melody.json [--body male|female|child] [--voice classic|natural]";
     let (out, v) = parse(a, USE, &["--melody", "--body"])?;
     let (Some(out), Some(path)) = (out, flag(&v, "--melody")) else { return Err(USE.to_string()) };
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let melody: Melody = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
-    let sung = lipsync::sing(&g2p()?, &melody, flag(&v, "--body").unwrap_or("male"), FS)?;
-    write(out, &sung.take.pcm, sung.to_json())
+    let bad = |e: serde_json::Error| format!("{path}: {e}");
+    let body = flag(&v, "--body").unwrap_or("male");
+    match voice {
+        Voice::Classic => {
+            classic::english_only(&serde_json::from_str(&text).map_err(bad)?)?;
+            let melody = serde_json::from_str(&text).map_err(bad)?;
+            let sung = classic::lipsync::sing(&classic::g2p()?, &melody, body, FS)?;
+            write(out, &sung.take.pcm, sung.to_json())
+        }
+        Voice::Natural => {
+            let melody: Melody = serde_json::from_str(&text).map_err(bad)?;
+            let sung = lipsync::sing(&g2p()?, &melody, body, FS)?;
+            write(out, &sung.take.pcm, sung.to_json())
+        }
+    }
 }
 
 /// `call <out.wav> --creature <id> [--call <id>]`, or `call --list`

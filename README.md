@@ -104,6 +104,9 @@ cargo run --release -p chimera-cli -- sing out.wav --melody melody.json     # re
 cargo run --release -p chimera-cli -- call out.wav --creature seal --call zap   # a creature call; call --list
 ```
 
+`speak`, `sing` and `render notes` take `--voice classic|natural`. Classic, the default, is this fork's
+own voice (English only); natural is the current engine, which everything else uses.
+
 `cargo install --path crates/chimera-cli` puts `chimera` on your PATH; the pronunciation
 dictionary is built into the binary, so it runs from anywhere (`chimera licenses` prints the
 notice that comes with it). Weft's `weft voice synth|sing --provider chimera` runs it. The

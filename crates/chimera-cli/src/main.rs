@@ -4,6 +4,7 @@
 //! WAVs: `bun tools/spectrogram.ts in.wav out.png [title] [maxFreq] [windowMs]`.
 
 mod calibrate;
+mod classic;
 mod compare;
 mod diagnose;
 mod js;
@@ -11,7 +12,7 @@ mod render;
 mod speak;
 mod wav;
 
-use chimera::anatomy::human::{BODY_CHILD, BODY_FEMALE, BODY_MALE, BodyMix, HumanBody};
+use chimera::anatomy::human::{BODY_CHILD, BODY_FEMALE, BODY_MALE, HumanBody};
 use chimera::phonetics::syllables::Lang;
 use std::process::ExitCode;
 
@@ -28,7 +29,7 @@ usage: chimera <command> [args] [--float]
   render notes   <in.json> <out> [male|female|child] [--artic tracks.json] [--tele voice.tele]
                  (melody file; midi <= 0 is a rest; \"lang\": \"tr\", \"es\" or \"fi\" reads Latin script accordingly;
                  \"dialect\": \"neutro\", \"rioplatense\", or \"castellano\" selects Spanish;
-                 --artic also writes the articulators at 100 Hz)
+                 --artic also writes the articulators at 100 Hz; other languages need --voice natural)
   render beatbox [outdir] [preset name | pattern] [male|female|child] [bpm] [bars]
   render creature [creatureId] [outdir]
   render vowels  [male|female|child] [out]
@@ -51,6 +52,8 @@ usage: chimera <command> [args] [--float]
 
   licenses       (the notices of data built into this binary: the CMU Pronouncing Dictionary)
 
+render notes, speak and sing take --voice classic|natural: classic (the default) is this fork's
+own voice, frozen, English only; natural is the current engine, which every other command uses.
 Output names are stems (<out>.wav). --float writes 32-bit float WAVs instead of 16-bit PCM.
 Calibration writes the tables the engine embeds, in crates/chimera/src/phonetics/.";
 
@@ -84,14 +87,27 @@ pub fn body(name: &str) -> Result<HumanBody, String> {
     }
 }
 
-/// The app's body mix for a body preset (female 0..1, child 0..1), as `src/ui/body.ts` PRESETS.
-pub fn body_mix(name: &str) -> Result<BodyMix, String> {
-    match name {
-        "male" => Ok(BodyMix::new(0.0, 0.0)),
-        "female" => Ok(BodyMix::new(1.0, 0.0)),
-        "child" => Ok(BodyMix::new(0.0, 1.0)),
-        _ => Err(format!("unknown body {name:?}; have male, female, child")),
-    }
+/// The engine a command renders with: `--voice classic|natural`.
+#[derive(Clone, Copy)]
+pub enum Voice {
+    /// the fork's engine before it merged upstream (`classic.rs`)
+    Classic,
+    /// `crates/chimera`
+    Natural,
+}
+
+/// Take `--voice classic|natural` out of a command's arguments; without it, classic.
+fn take_voice(a: &[String]) -> Result<(Voice, Vec<String>), String> {
+    let mut rest = a.to_vec();
+    let Some(i) = rest.iter().position(|x| x == "--voice") else { return Ok((Voice::Classic, rest)) };
+    let voice = match rest.get(i + 1).map(String::as_str) {
+        Some("classic") => Voice::Classic,
+        Some("natural") => Voice::Natural,
+        Some(v) => return Err(format!("unknown voice {v:?}; have classic, natural")),
+        None => return Err("--voice needs classic or natural".to_string()),
+    };
+    rest.drain(i..i + 2);
+    Ok((voice, rest))
 }
 
 /// `<out>.wav` for an output stem (a trailing `.wav` is accepted too).
@@ -125,15 +141,18 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 "spanish" => render::spanish(&ctx, rest),
                 "finnish" => render::finnish(&ctx, rest),
                 "song" => render::song(&ctx, rest),
-                "notes" => render::notes(&ctx, rest),
+                "notes" => match take_voice(rest)? {
+                    (Voice::Classic, rest) => classic::notes(&ctx, &rest),
+                    (Voice::Natural, rest) => render::notes(&ctx, &rest),
+                },
                 "beatbox" => render::beatbox(&ctx, rest),
                 "creature" => render::creature(&ctx, rest),
                 "vowels" => render::vowels(&ctx, rest),
                 _ => Err(format!("unknown render kind {kind:?}\n\n{USAGE}")),
             }
         }
-        ["speak", ..] => speak::speak(&args[1..]),
-        ["sing", ..] => speak::sing(&args[1..]),
+        ["speak", ..] => take_voice(&args[1..]).and_then(|(voice, a)| speak::speak(voice, &a)),
+        ["sing", ..] => take_voice(&args[1..]).and_then(|(voice, a)| speak::sing(voice, &a)),
         ["call", ..] => speak::call(&args[1..]),
         ["compare", "csd", ..] => compare::csd(&ctx, &args[2..]),
         ["compare", "tsp", ..] => compare::tsp::run(&ctx, &args[2..]),

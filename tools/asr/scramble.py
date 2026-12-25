@@ -88,7 +88,7 @@ def render(lines, body, stem):
     melody = {"bpm": BPM, "t0": T0, "lyrics": "\n".join(lines), "notes": notes, **MELODY_EXTRA}
     with open(stem + ".json", "w") as f:
         json.dump(melody, f, ensure_ascii=False)
-    subprocess.run([CLI, "render", "notes", stem + ".json", stem, body], check=True, capture_output=True)
+    subprocess.run([CLI, "render", "notes", stem + ".json", stem, body, "--voice", "natural"], check=True, capture_output=True)
     return spans
 
 
