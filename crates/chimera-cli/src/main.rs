@@ -37,7 +37,8 @@ usage: chimera <command> [args] [--float]
   sing           <out.wav> --melody melody.json [--body male|female|child]
   call           <out.wav> --creature songbird|seal|alligator|elephant [--call <id>] | call --list
                  (each prints JSON: word timings and the mouth's shape and openness at 100 Hz,
-                 for animating a face; melody.json is render notes' format)
+                 for animating a face; melody.json is render notes' format, but only lyrics are
+                 sung: with \"syllables\" or another \"lang\", use render notes --voice natural)
   syllables      \"lyrics\" [en|tr|es|fi] [--dialect neutro|rioplatense|castellano]
                  (what the language front ends read: one JSON syllable per sung
                  note; es/tr/fi read Latin script as Spanish, Turkish or Finnish)
@@ -96,18 +97,15 @@ pub enum Voice {
     Natural,
 }
 
-/// Take `--voice classic|natural` out of a command's arguments; without it, classic.
-fn take_voice(a: &[String]) -> Result<(Voice, Vec<String>), String> {
-    let mut rest = a.to_vec();
-    let Some(i) = rest.iter().position(|x| x == "--voice") else { return Ok((Voice::Classic, rest)) };
-    let voice = match rest.get(i + 1).map(String::as_str) {
-        Some("classic") => Voice::Classic,
-        Some("natural") => Voice::Natural,
-        Some(v) => return Err(format!("unknown voice {v:?}; have classic, natural")),
-        None => return Err("--voice needs classic or natural".to_string()),
-    };
-    rest.drain(i..i + 2);
-    Ok((voice, rest))
+impl Voice {
+    /// The voice a `--voice` value names; without the flag, classic.
+    pub fn named(name: Option<&str>) -> Result<Voice, String> {
+        match name {
+            None | Some("classic") => Ok(Voice::Classic),
+            Some("natural") => Ok(Voice::Natural),
+            Some(v) => Err(format!("unknown voice {v:?}; have classic, natural")),
+        }
+    }
 }
 
 /// `<out>.wav` for an output stem (a trailing `.wav` is accepted too).
@@ -141,18 +139,15 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 "spanish" => render::spanish(&ctx, rest),
                 "finnish" => render::finnish(&ctx, rest),
                 "song" => render::song(&ctx, rest),
-                "notes" => match take_voice(rest)? {
-                    (Voice::Classic, rest) => classic::notes(&ctx, &rest),
-                    (Voice::Natural, rest) => render::notes(&ctx, &rest),
-                },
+                "notes" => render::notes(&ctx, rest),
                 "beatbox" => render::beatbox(&ctx, rest),
                 "creature" => render::creature(&ctx, rest),
                 "vowels" => render::vowels(&ctx, rest),
                 _ => Err(format!("unknown render kind {kind:?}\n\n{USAGE}")),
             }
         }
-        ["speak", ..] => take_voice(&args[1..]).and_then(|(voice, a)| speak::speak(voice, &a)),
-        ["sing", ..] => take_voice(&args[1..]).and_then(|(voice, a)| speak::sing(voice, &a)),
+        ["speak", ..] => speak::speak(&args[1..]),
+        ["sing", ..] => speak::sing(&args[1..]),
         ["call", ..] => speak::call(&args[1..]),
         ["compare", "csd", ..] => compare::csd(&ctx, &args[2..]),
         ["compare", "tsp", ..] => compare::tsp::run(&ctx, &args[2..]),

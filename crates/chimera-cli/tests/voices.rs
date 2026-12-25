@@ -18,8 +18,8 @@ fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_chimera")).args(args).output().expect("run chimera")
 }
 
-/// The files one of `COMMANDS` writes, with `extra` arguments after its own.
-fn files(command: &[&str], name: &str, extra: &[&str]) -> Vec<Vec<u8>> {
+/// What one of `COMMANDS` prints and the files it writes, with `extra` arguments after its own.
+fn render(command: &[&str], name: &str, extra: &[&str]) -> (Vec<u8>, Vec<Vec<u8>>) {
     let (stem, melody) = (tmp(name), tmp(&format!("{name}-melody.json")));
     std::fs::write(&melody, MELODY).unwrap();
     let mut args: Vec<String> = command.iter().map(|a| a.replace("OUT", &stem).replace("MELODY", &melody)).collect();
@@ -27,7 +27,11 @@ fn files(command: &[&str], name: &str, extra: &[&str]) -> Vec<Vec<u8>> {
     let out = run(&args.iter().map(String::as_str).collect::<Vec<_>>());
     assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
     let written: &[&str] = if command[0] == "render" { &["wav", "json", "tele"] } else { &["wav"] };
-    written.iter().map(|ext| std::fs::read(format!("{stem}.{ext}")).unwrap()).collect()
+    (out.stdout, written.iter().map(|ext| std::fs::read(format!("{stem}.{ext}")).unwrap()).collect())
+}
+
+fn files(command: &[&str], name: &str, extra: &[&str]) -> Vec<Vec<u8>> {
+    render(command, name, extra).1
 }
 
 /// FNV-1a, 64 bits.
@@ -66,6 +70,25 @@ fn classic_is_byte_for_byte_the_fork_before_the_merge() {
 }
 
 #[test]
+fn the_voice_flag_is_read_like_the_other_flags() {
+    // the last one wins
+    for (i, command) in COMMANDS.iter().enumerate() {
+        let twice = files(command, &format!("twice-{i}"), &["--voice", "natural", "--voice", "classic"]);
+        assert!(twice == files(command, &format!("once-{i}"), &[]), "{command:?}");
+    }
+    // a text may be "--voice", as before the merge
+    let out = run(&["speak", &tmp("text.wav"), "--text", "--voice"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    // render notes ignored a flag it didn't know, so `--voice=natural` sang classic
+    let melody = tmp("flags.json");
+    std::fs::write(&melody, MELODY).unwrap();
+    for flag in ["--voice=natural", "--vioce"] {
+        let out = run(&["render", "notes", &melody, &tmp("flags"), "male", flag]);
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains(&format!("unknown flag {flag}")), "{flag}");
+    }
+}
+
+#[test]
 fn an_unknown_voice_is_refused_with_the_choices() {
     for command in COMMANDS {
         for voice in [&["--voice", "robot"][..], &["--voice"]] {
@@ -76,31 +99,53 @@ fn an_unknown_voice_is_refused_with_the_choices() {
     }
 }
 
+/// Runs a melody of a note or two through `render notes` and `sing` in a voice: what each printed on
+/// stderr, or nothing if it sang.
+fn errors(name: &str, notes: &str, extra: &str, voice: &str) -> [String; 2] {
+    let (melody, out) = (tmp(&format!("{name}.json")), tmp(name));
+    std::fs::write(&melody, format!(r#"{{"bpm": 120, "notes": {notes}, {extra}}}"#)).unwrap();
+    [&["render", "notes", &melody, &out, "male"][..], &["sing", &out, "--melody", &melody]].map(|command| {
+        let out = run(&[command, &["--voice", voice]].concat());
+        let e = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(out.status.success(), e.is_empty(), "{command:?} {extra}: {e}");
+        e
+    })
+}
+
 #[test]
-fn classic_refuses_a_melody_it_would_sing_wrongly() {
-    let melody = tmp("foreign.json");
+fn a_melody_a_voice_would_sing_wrongly_is_refused() {
+    // fields only render notes reads, and only with natural; sing has no lexicon for characters
     for extra in [
         r#""lyrics": "la", "lang": "es""#,
         r#""lyrics": "la", "lang": "es", "dialect": "castellano""#,
-        r#""syllables": [{"text": "na", "onset": [{"ipa": "n"}], "nucleus": {"ipa": "a"}, "coda": []}]"#,
-        r#""lyrics": "да""#,
-        r#""lyrics": "나""#,
-        r#""lyrics": "な""#,
+        r#""lyrics": "la", "syllables": [{"text": "na", "onset": [{"ipa": "n"}], "nucleus": {"ipa": "a"}, "coda": []}]"#,
         r#""lyrics": "你""#,
-        r#""lyrics": "nǐ hǎo""#,
     ] {
-        std::fs::write(&melody, format!(r#"{{"bpm": 120, "notes": [[60, 1]], {extra}}}"#)).unwrap();
-        for command in [&["render", "notes", &melody, &tmp("foreign")][..], &["sing", &tmp("foreign.wav"), "--melody", &melody]] {
-            let out = run(command);
-            let e = String::from_utf8_lossy(&out.stderr);
-            assert!(!out.status.success() && e.contains("use --voice natural"), "{command:?} {extra}: {e}");
-        }
+        let [notes, sing] = errors("foreign", "[[60, 1]]", extra, "classic");
+        assert!(notes.contains("use --voice natural"), "{extra}: {notes}");
+        assert!(sing.contains("use render notes --voice natural"), "{extra}: {sing}");
+        let [notes, sing] = errors("foreign", "[[60, 1]]", extra, "natural");
+        assert_eq!(notes, "", "{extra}");
+        assert!(sing.contains("use render notes --voice natural"), "{extra}: {sing}");
     }
-    // still English, and sung before the merge: accents, an explicit "en", an English "dialect", nulls
-    for extra in [r#""lyrics": "naïve café""#, r#""lyrics": "hello", "lang": "en", "dialect": "us""#, r#""lyrics": "hello", "lang": null, "syllables": null"#] {
-        std::fs::write(&melody, format!(r#"{{"bpm": 120, "notes": [[60, 1], [62, 1]], {extra}}}"#)).unwrap();
-        let out = run(&["render", "notes", &melody, &tmp("english")]);
-        let e = String::from_utf8_lossy(&out.stderr);
-        assert!(!e.contains("--voice"), "{extra}: {e}");
+    // lyrics in the other scripts, which natural reads in both commands
+    for (lyrics, notes) in [("да", "[[60, 1]]"), ("나", "[[60, 1]]"), ("な", "[[60, 1]]"), ("nǐ hǎo", "[[60, 1], [62, 1]]")] {
+        let extra = format!(r#""lyrics": "{lyrics}""#);
+        for e in errors("foreign", notes, &extra, "classic") {
+            assert!(e.contains("use --voice natural"), "{lyrics}: {e}");
+        }
+        assert_eq!(errors("foreign", notes, &extra, "natural"), ["", ""], "{lyrics}");
+    }
+}
+
+#[test]
+fn classic_still_sings_the_english_melodies_it_sang_before_the_merge() {
+    for extra in [
+        r#""lyrics": "naïve""#,
+        r#""lyrics": "hello", "lang": "en", "dialect": "us""#,
+        r#""lyrics": "hello", "lang": "en-US""#,
+        r#""lyrics": "hello", "lang": null, "syllables": null"#,
+    ] {
+        assert_eq!(errors("english", "[[60, 1], [62, 1]]", extra, "classic"), ["", ""], "{extra}");
     }
 }

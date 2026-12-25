@@ -27,19 +27,23 @@ fn read_syllables(j: &Value) -> Result<Vec<Syllable>, String> {
     Ok(lyrics_to_syllables(j["lyrics"].as_str().ok_or("lyrics missing")?, &g2p()?))
 }
 
+/// What makes a melody more than English lyrics: its `"syllables"`, or a `"lang"` other than English
+/// (`"en-US"` is English). null is absent, and a `"dialect"` only means something beside Spanish.
+pub fn foreign_field(j: &Value) -> Option<String> {
+    let english = |l: &Value| l.as_str().is_some_and(|l| l.to_ascii_lowercase().split(['-', '_']).next() == Some("en"));
+    if j.get("syllables").is_some_and(|s| !s.is_null()) {
+        return Some("\"syllables\"".to_string());
+    }
+    j.get("lang").filter(|l| !l.is_null() && !english(l)).map(|l| format!("\"lang\": {l}"))
+}
+
 /// Refuse a melody that says or needs what only the natural engine reads.
 pub fn english_only(j: &Value) -> Result<(), String> {
     use chimera::phonetics::{japanese::is_kana, korean::is_hangul, russian::contains_russian, speak::is_mandarin_text, syllables::Lang};
     let lyrics = j["lyrics"].as_str().unwrap_or("");
-    // null is absent, and a "dialect" only means something beside "lang": "es", as in render notes
-    let what = if j.get("syllables").is_some_and(|s| !s.is_null()) {
-        "\"syllables\" (a render notes field)".to_string()
-    } else if let Some(l) = j.get("lang").filter(|l| !l.is_null() && *l != "en") {
-        format!("\"lang\": {l} (a render notes field)")
-    } else if contains_russian(lyrics) || lyrics.chars().any(|c| is_hangul(c) || is_kana(c)) || is_mandarin_text(lyrics, Lang::En) {
-        "another language's".to_string()
-    } else {
-        return Ok(());
-    };
-    Err(format!("the classic voice sings plain English lyrics, not {what}: use --voice natural"))
+    let foreign = contains_russian(lyrics) || lyrics.chars().any(|c| is_hangul(c) || is_kana(c)) || is_mandarin_text(lyrics, Lang::En);
+    match foreign_field(j).or(foreign.then(|| "another language's".to_string())) {
+        Some(what) => Err(format!("the classic voice sings plain English lyrics, not {what}: use --voice natural")),
+        None => Ok(()),
+    }
 }

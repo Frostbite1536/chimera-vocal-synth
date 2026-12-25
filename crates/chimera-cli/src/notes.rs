@@ -9,7 +9,8 @@ use super::engine::phonetics::sing::{SongOptions, SungNote, midi_to_hz, plan_son
 use super::engine::voice::human_voice::{HumanVoice, SCOPE_POINTS, SourcePatch, VoiceTelemetry};
 use super::read_syllables;
 use crate::js::fixed;
-use crate::{Ctx, FS, arg, peak, wav_name};
+use crate::render::NotesArgs;
+use crate::{Ctx, FS, peak};
 
 /// Render `out.len()` samples in 128-sample blocks, as the tools did.
 pub(crate) fn render_blocks(v: &mut HumanVoice, out: &mut [f32]) {
@@ -139,32 +140,14 @@ fn render_tracked(v: &mut HumanVoice, out: &mut [f32], artic: bool, tele: bool) 
 
 /// A melody from a JSON file: `{"bpm", "lyrics", "notes": [[midi, beats], ...], "vibrato"?}`.
 /// One lyric syllable per sounding note; a note with midi <= 0 is a rest, which splits the
-/// melody into phrases planned separately on one voice.
-/// `render notes <in.json> <out> [body] [--artic tracks.json] [--tele voice.tele]
-/// [--voice classic|natural]` (main.rs takes `--voice`): `--artic` also
-/// writes the articulators over time (`{"rate", "body", "keys", "frames"}`), to animate a face in
-/// sync; `--tele` writes the voice's whole telemetry over time (see `TeleRecorder`), which the
-/// app's duet page replays on a 3D head. The melody file may give `"syllables"` (IPA
-/// onset/nucleus/coda per sounding note, optional `"pitch"` bends) instead of `"lyrics"`: a
-/// language front end's output (docs/language-front-ends.md).
-pub fn notes(ctx: &Ctx, a: &[String]) -> Result<(), String> {
-    let mut artic_out: Option<String> = None;
-    let mut tele_out: Option<String> = None;
-    let mut rest = Vec::new();
-    let mut it = a.iter();
-    while let Some(x) = it.next() {
-        if x == "--artic" {
-            artic_out = Some(it.next().ok_or("--artic needs a file")?.clone());
-        } else if x == "--tele" {
-            tele_out = Some(it.next().ok_or("--tele needs a file")?.clone());
-        } else {
-            rest.push(x.clone());
-        }
-    }
-    let a = &rest[..];
-    let input = a.first().ok_or("render notes <in.json> <out> [male|female|child] [--artic tracks.json] [--tele voice.tele] [--voice classic|natural]")?;
-    let out_name = wav_name(arg(a, 1, "out/notes"));
-    let body_name = arg(a, 2, "male");
+/// melody into phrases planned separately on one voice. `--artic` also writes the articulators over
+/// time (`{"rate", "body", "keys", "frames"}`), to animate a face in sync; `--tele` writes the
+/// voice's whole telemetry over time (see `TeleRecorder`), which the app's duet page replays on a
+/// 3D head. The melody file may give `"syllables"` (IPA onset/nucleus/coda per sounding note,
+/// optional `"pitch"` bends) instead of `"lyrics"`: a language front end's output
+/// (docs/language-front-ends.md).
+pub fn notes(ctx: &Ctx, a: &NotesArgs) -> Result<(), String> {
+    let NotesArgs { input, out_name, body_name, artic_out, tele_out } = a;
     let (b, mix, _) = body_preset(body_name)?;
     let text = std::fs::read_to_string(input).map_err(|e| format!("{input}: {e}"))?;
     let j: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{input}: {e}"))?;
@@ -195,7 +178,7 @@ pub fn notes(ctx: &Ctx, a: &[String]) -> Result<(), String> {
         if phrase.is_empty() {
             return;
         }
-        let plan = plan_song(phrase, &SongOptions { body: body_name.into(), bpm, t0: start, vibrato });
+        let plan = plan_song(phrase, &SongOptions { body: body_name.as_str().into(), bpm, t0: start, vibrato });
         v.schedule(&plan.gestures);
         *end = js_max(*end, plan.end);
         phrase.clear();

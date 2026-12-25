@@ -4,19 +4,21 @@
 //! `mouth.shapes` per 10 ms; `mouth.channels`, how open, round and spread, base-36 per 10 ms)
 //! and, for speech and song, the clip-relative `[start, end)` of each whitespace word. The
 //! rendering and the mouth are the engine's (`chimera::lipsync`); this file reads arguments and
-//! writes files. `speak` and `sing` take `--voice classic|natural` (main.rs), the engine to use.
+//! writes files. `speak` and `sing` take `--voice classic|natural`, the engine to use.
 //!
 //! - `speak <out.wav> --text "…" [--body male|female|child]`: English text, the `render text`
 //!   plan, cut after its silent tail.
 //! - `sing <out.wav> --melody melody.json [--body …]`: `{ bpm, lyrics, notes: [[midi, beats], …],
 //!   vibrato?, t0? }` as `render notes` reads it; also prints `lead` (the clip time of the first
-//!   note's beat) and `notes` (each sounding note's `[start, end)`).
+//!   note's beat) and `notes` (each sounding note's `[start, end)`). Only lyrics are sung: a melody
+//!   with `syllables` or another `lang` is `render notes --voice natural`'s.
 //! - `call <out.wav> --creature songbird|seal|alligator|elephant [--call <id>]`: one call, its
 //!   beak or jaw as the mouth (`rest` or `open`). `call --list` prints the creatures' calls.
 
 use crate::render::g2p;
 use crate::{FS, Voice, classic, wav};
 use chimera::lipsync::{self, Melody};
+use chimera::phonetics::mandarin::is_han;
 use serde_json::{Value, json};
 
 fn write(out: &str, pcm: &[f32], mut summary: Value) -> Result<(), String> {
@@ -46,13 +48,13 @@ fn flag<'a>(values: &[(&str, &'a str)], name: &str) -> Option<&'a str> {
     values.iter().rev().find(|(k, _)| *k == name).map(|(_, v)| *v)
 }
 
-/// `speak <out.wav> --text "…" [--body male|female|child]`
-pub fn speak(voice: Voice, a: &[String]) -> Result<(), String> {
+/// `speak <out.wav> --text "…" [--body male|female|child] [--voice classic|natural]`
+pub fn speak(a: &[String]) -> Result<(), String> {
     const USE: &str = "speak <out.wav> --text \"English text.\" [--body male|female|child] [--voice classic|natural]";
-    let (out, v) = parse(a, USE, &["--text", "--body"])?;
+    let (out, v) = parse(a, USE, &["--text", "--body", "--voice"])?;
     let (Some(out), Some(text)) = (out, flag(&v, "--text")) else { return Err(USE.to_string()) };
     let body = flag(&v, "--body").unwrap_or("male");
-    match voice {
+    match Voice::named(flag(&v, "--voice"))? {
         Voice::Classic => {
             let spoken = classic::lipsync::speak(&classic::g2p()?, text, body, FS)?;
             write(out, &spoken.take.pcm, spoken.to_json())
@@ -64,17 +66,25 @@ pub fn speak(voice: Voice, a: &[String]) -> Result<(), String> {
     }
 }
 
-/// `sing <out.wav> --melody melody.json [--body male|female|child]`
-pub fn sing(voice: Voice, a: &[String]) -> Result<(), String> {
+/// `sing <out.wav> --melody melody.json [--body male|female|child] [--voice classic|natural]`
+pub fn sing(a: &[String]) -> Result<(), String> {
     const USE: &str = "sing <out.wav> --melody melody.json [--body male|female|child] [--voice classic|natural]";
-    let (out, v) = parse(a, USE, &["--melody", "--body"])?;
+    let (out, v) = parse(a, USE, &["--melody", "--body", "--voice"])?;
     let (Some(out), Some(path)) = (out, flag(&v, "--melody")) else { return Err(USE.to_string()) };
+    let voice = Voice::named(flag(&v, "--voice"))?;
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let bad = |e: serde_json::Error| format!("{path}: {e}");
     let body = flag(&v, "--body").unwrap_or("male");
+    // neither engine's `sing` reads these fields (it would sing "es" as English), nor has it the
+    // Mandarin lexicon
+    let j: Value = serde_json::from_str(&text).map_err(bad)?;
+    let han = j["lyrics"].as_str().is_some_and(|l| l.chars().any(is_han));
+    if let Some(what) = classic::foreign_field(&j).or(han.then(|| "Chinese characters".to_string())) {
+        return Err(format!("sing does not read {what}: use render notes --voice natural"));
+    }
     match voice {
         Voice::Classic => {
-            classic::english_only(&serde_json::from_str(&text).map_err(bad)?)?;
+            classic::english_only(&j)?;
             let melody = serde_json::from_str(&text).map_err(bad)?;
             let sung = classic::lipsync::sing(&classic::g2p()?, &melody, body, FS)?;
             write(out, &sung.take.pcm, sung.to_json())

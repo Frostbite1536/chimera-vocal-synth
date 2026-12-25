@@ -1,7 +1,7 @@
 //! `chimera render …`: ports of `tools/render-{speech,text,song,beatbox,creature,vowels}.ts`.
 
 use crate::js::{fixed, num, pad_end, pad_start};
-use crate::{Ctx, FS, arg, body, peak, repo_path, wav_name};
+use crate::{Ctx, FS, Voice, arg, body, classic, peak, repo_path, wav_name};
 use chimera as engine;
 use chimera::analysis::lpc::{FormantOpts, estimate_formants};
 use chimera::analysis::pitch::{YinOpts, yin_pitch};
@@ -474,8 +474,45 @@ pub fn song(ctx: &Ctx, a: &[String]) -> Result<(), String> {
 #[allow(clippy::duplicate_mod)] // on purpose: once per engine
 #[path = "notes.rs"]
 mod notes;
-pub use notes::notes;
 pub(crate) use notes::render_blocks;
+
+/// `render notes`' arguments, but for the voice.
+pub struct NotesArgs {
+    pub input: String,
+    pub out_name: String,
+    pub body_name: String,
+    pub artic_out: Option<String>,
+    pub tele_out: Option<String>,
+}
+
+/// A melody file sung (see `notes::notes`) by the voice asked for. `render notes <in.json> <out>
+/// [body] [--artic tracks.json] [--tele voice.tele] [--voice classic|natural]`
+pub fn notes(ctx: &Ctx, a: &[String]) -> Result<(), String> {
+    const USE: &str = "render notes <in.json> <out> [male|female|child] [--artic tracks.json] [--tele voice.tele] [--voice classic|natural]";
+    let (mut artic_out, mut tele_out, mut voice) = (None, None, None);
+    let mut rest = Vec::new();
+    let mut it = a.iter();
+    while let Some(x) = it.next() {
+        match x.as_str() {
+            "--artic" => artic_out = Some(it.next().ok_or("--artic needs a file")?.clone()),
+            "--tele" => tele_out = Some(it.next().ok_or("--tele needs a file")?.clone()),
+            "--voice" => voice = Some(it.next().ok_or("--voice needs classic or natural")?.as_str()),
+            flag if flag.starts_with("--") => return Err(format!("unknown flag {flag}\n{USE}")),
+            _ => rest.push(x.clone()),
+        }
+    }
+    let args = NotesArgs {
+        input: rest.first().ok_or(USE)?.clone(),
+        out_name: wav_name(arg(&rest, 1, "out/notes")),
+        body_name: arg(&rest, 2, "male").to_string(),
+        artic_out,
+        tele_out,
+    };
+    match Voice::named(voice)? {
+        Voice::Classic => classic::notes(ctx, &args),
+        Voice::Natural => notes::notes(ctx, &args),
+    }
+}
 
 /// A melody file's syllables, one per sounding note.
 fn read_syllables(j: &serde_json::Value) -> Result<Vec<Syllable>, String> {
